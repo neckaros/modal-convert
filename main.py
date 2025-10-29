@@ -1,11 +1,12 @@
 # main.py
 """Modal deployment entry point"""
 import asyncio
+import threading
 import modal
-from core.storage import ModalStorage
-from core.worker import transcode_video, detect_encoder_capabilities
+from core.storage import ModalStorage, default_state
+from core.worker import download_with_resume, transcode_video, detect_encoder_capabilities
 from core.api import create_app
-from rs_common_interfaces_py import RsVideoTranscodeJobStatus, RsVideoTranscodeStatus
+from rs_common_interfaces_py import RsVideoTranscodeJobStatus, RsVideoTranscodeStatus, VideoConvertJob
 # Modal resources
 image = (
     modal.Image.from_registry(
@@ -84,20 +85,35 @@ def cleanup_old_files():
         
         if (status == RsVideoTranscodeStatus.COMPLETED and
             not already_deleted and created_at < cutoff_time):
-            file_path = data.path
-            if file_path and storage.file_exists(file_path):
-                storage.delete_file(file_path)
-                data.deleted_at = time_in_ms()
-                storage.set_state(job_id, data)
-                deleted_count += 1
+            folder_path = storage.get_job_path(job_id)
+            storage.delete_directory(folder_path)
+            data.deleted_at = time_in_ms()
+            storage.set_state(job_id, data)
+            deleted_count += 1
     
     storage.commit()
     print(f"Cleanup complete. Deleted {deleted_count} files.")
 
+# Cleanup job
+@app.function(
+    image=image,
+    volumes={"/vol": out_vol},
+    timeout=60 * 20,
+)
 # Create and expose FastAPI app
-def worker_func(job_id, job):
+def process_copy(job_id: str, job: VideoConvertJob):
     """Wrapper that spawns Modal function"""
+    state = storage.get_state(job_id) or default_state(job_id)
+    state.status = RsVideoTranscodeStatus.PENDING
+    storage.set_state(job_id=job_id, data=state)
+    
+    dst = storage.get_file_path(job_id, "input")
+    download_with_resume(url=job.source.url, output_path=dst, job_id=job_id, storage=storage)
     transcode_worker.spawn(job_id, job)
+
+def worker_func(job_id: str, job: VideoConvertJob):
+    """Run worker in background thread"""
+    process_copy.spawn(job_id, job)
 
 api = create_app(storage, worker_func,capabilities_func=get_hardware_capabilities,  # GPU detection function
     cache_dict=capabilities_cache)

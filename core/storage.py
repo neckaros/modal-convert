@@ -1,6 +1,7 @@
 # core/storage.py
 """Storage abstraction for Modal and local environments"""
 from abc import ABC, abstractmethod
+import shutil
 from typing import Optional, Dict, Any, Iterator
 import os
 import json
@@ -24,6 +25,12 @@ class StorageBackend(ABC):
     def get_state(self, job_id: str) -> Optional[RsVideoTranscodeJobStatus]:
         """Get job state"""
         pass
+
+    @abstractmethod
+    def is_cancelled(self, job_id: str) -> bool:
+        """Get job state"""
+        pass
+    
     
     @abstractmethod
     def set_state(self, job_id: str, data: RsVideoTranscodeJobStatus):
@@ -39,7 +46,12 @@ class StorageBackend(ABC):
     def get_file_path(self, job_id: str, filename: str) -> str:
         """Get path for output file"""
         pass
-    
+
+    @abstractmethod
+    def get_job_path(self, job_id: str) -> str:
+        """Get path for output file"""
+        pass
+
     @abstractmethod
     def file_exists(self, path: str) -> bool:
         """Check if file exists"""
@@ -49,12 +61,19 @@ class StorageBackend(ABC):
     def delete_file(self, path: str):
         """Delete a file"""
         pass
-    
+    @abstractmethod
+    def delete_directory(self, path: str) -> bool:
+        """Delete directory and all its contents. Returns True if successful."""
+        pass
+
     @abstractmethod
     def commit(self):
         """Commit changes (no-op for local)"""
         pass
-
+    @abstractmethod
+    def refresh(self):
+        """Commit changes (no-op for local)"""
+        pass
 
 class LocalStorage(StorageBackend):
     """Local filesystem storage"""
@@ -73,6 +92,13 @@ class LocalStorage(StorageBackend):
         data = json.loads(state_file.read_text())
         return RsVideoTranscodeJobStatus.model_validate(data)
     
+    def is_cancelled(self, job_id: str) -> bool:
+        state = self.get_state(job_id=job_id)
+        if not state:
+            return True
+        return state.status == RsVideoTranscodeStatus.CANCELED
+        
+    
     def set_state(self, job_id: str, data: RsVideoTranscodeJobStatus):
         state_file = self.state_dir / f"{job_id}.json"
         json_str = data.model_dump_json(by_alias=True, indent=2)
@@ -83,9 +109,13 @@ class LocalStorage(StorageBackend):
             yield f.stem
     
     def get_file_path(self, job_id: str, filename: str) -> str:
+        job_dir = self.get_job_path(job_id=job_id)
+        return f"{job_dir}/{filename}"
+    
+    def get_job_path(self, job_id: str) -> str:
         job_dir = self.files_dir / job_id
         job_dir.mkdir(exist_ok=True)
-        return str(job_dir / filename)
+        return str(job_dir)
     
     def file_exists(self, path: str) -> bool:
         return Path(path).exists()
@@ -97,8 +127,29 @@ class LocalStorage(StorageBackend):
             # Remove empty parent directory
             if p.parent.exists() and not any(p.parent.iterdir()):
                 p.parent.rmdir()
-    
+                
+    def delete_directory(self, path: str) -> bool:
+        """Delete directory and all its contents"""
+        if not os.path.exists(path):
+            print(f"Directory doesn't exist: {path}")
+            return False
+        
+        if not os.path.isdir(path):
+            print(f"Path is not a directory: {path}")
+            return False
+        
+        try:
+            shutil.rmtree(path)
+            print(f"✓ Deleted directory: {path}")
+            return True
+            
+        except Exception as e:
+            print(f"✗ Failed to delete directory {path}: {e}")
+            return False
+
     def commit(self):
+        pass  # No-op for local storage
+    def refresh(self):
         pass  # No-op for local storage
 
 
@@ -122,7 +173,15 @@ class ModalStorage(StorageBackend):
         except Exception as e:
             print(f"Error deserializing state for {job_id}: {e}")
             return None
-    
+
+    def is_cancelled(self, job_id: str) -> bool:
+        state = self.get_state(job_id=job_id)
+        if not state:
+            return True
+        return state.status == RsVideoTranscodeStatus.CANCELED
+        
+
+
     def set_state(self, job_id: str, data: RsVideoTranscodeJobStatus):
         """Serialize Pydantic model and save to Dict"""
         # Convert Pydantic model to dict (with aliases for camelCase)
@@ -132,9 +191,13 @@ class ModalStorage(StorageBackend):
         return iter(self.dict.keys())
     
     def get_file_path(self, job_id: str, filename: str) -> str:
+        job_dir = self.get_job_path(job_id=job_id)
+        return f"{job_dir}/{filename}"
+    
+    def get_job_path(self, job_id: str) -> str:
         job_dir = f"{self.volume_path}/{job_id}"
         os.makedirs(job_dir, exist_ok=True)
-        return f"{job_dir}/{filename}"
+        return job_dir
     
     def file_exists(self, path: str) -> bool:
         self.volume.reload()
@@ -147,5 +210,37 @@ class ModalStorage(StorageBackend):
             if os.path.isdir(job_dir) and not os.listdir(job_dir):
                 os.rmdir(job_dir)
     
+    def delete_directory(self, path: str) -> bool:
+        """Delete directory and all its contents from volume"""
+        if not os.path.exists(path):
+            print(f"Directory doesn't exist: {path}")
+            return False
+        
+        if not os.path.isdir(path):
+            print(f"Path is not a directory: {path}")
+            return False
+        
+        try:
+            # Remove directory and all contents
+            shutil.rmtree(path)
+            print(f"✓ Deleted directory: {path}")
+            
+            # Commit to persist deletion
+            self.volume.commit()
+            print(f"✓ Volume committed")
+            
+            return True
+            
+        except Exception as e:
+            print(f"✗ Failed to delete directory {path}: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+
+
     def commit(self):
         self.volume.commit()
+
+        
+    def refresh(self):
+        self.volume.reload()

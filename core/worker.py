@@ -7,6 +7,7 @@ import time
 import shlex
 from typing import Optional, Dict, Set
 from dataclasses import dataclass
+from fastapi import HTTPException
 import requests
 
 from rs_common_interfaces_py import VideoConvertJob, RsVideoCodec, RsVideoTranscodeStatus, RsVideoTranscodeJobStatus
@@ -175,13 +176,15 @@ def transcode_video(
     storage: StorageBackend,
 ):
     """Core transcoding function - auto-detects hardware encoding"""
-    
+    src = storage.get_file_path(job_id, "input")
+    if not storage.file_exists(src):
+        raise HTTPException(status_code=500, detail=f"Error: input file at {src} not found")
     # Detect capabilities once
     caps = detect_encoder_capabilities()
     
     # Update state
     state = storage.get_state(job_id) or default_state(job_id)
-    state.status = RsVideoTranscodeStatus.DOWNLOADING
+    state.status = RsVideoTranscodeStatus.PROCESSING
     state.progress = 0.0
     storage.set_state(job_id, state)
     
@@ -199,108 +202,55 @@ def transcode_video(
     print(f"CRF: {job.request.crf}")
     print(f"Encoder: {encoder_name or 'CPU (software)'}")
     
-    with tempfile.TemporaryDirectory() as tmp:
-        # Download source WITH PROGRESS
-        src = f"{tmp}/input"
-        print(f"\nDownloading from: {job.source.url}")
-        
-        try:
-            with requests.get(job.source.url, stream=True, timeout=60) as r:
-                r.raise_for_status()
-                
-                # Get total size if available
-                total_size = r.headers.get('content-length')
-                if total_size:
-                    total_size = int(total_size)
-                    print(f"File size: {total_size / (1024*1024):.2f} MB")
-                else:
-                    print("File size: unknown")
-                
-                downloaded = 0
-                last_update = time.time()
-                
-                with open(src, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=1 << 20):  # 1MB chunks
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            
-                            # Update progress every 0.5 seconds
-                            now = time.time()
-                            if now - last_update > 0.5:
-                                if total_size:
-                                    download_pct = int((downloaded / total_size) * 100)
-                                    mb_downloaded = downloaded / (1024*1024)
-                                    mb_total = total_size / (1024*1024)
-                                    
-                                    print(f"Downloaded: {download_pct}% ({mb_downloaded:.1f} / {mb_total:.1f} MB)")
-                                    new_state = state.model_copy(update={"progress": download_pct})
-                                    storage.set_state(job_id, new_state)
-                                else:
-                                    # No total size known
-                                    mb_downloaded = downloaded / (1024*1024)
-                                    print(f"Downloaded: {mb_downloaded:.1f} MB")
-                                    
-                                
-                                last_update = now
-                new_state = state.model_copy(update={"progress": 100.0})
-                storage.set_state(job_id, new_state)
-                print(f"✓ Download complete: {downloaded / (1024*1024):.2f} MB")
-        
-        except requests.RequestException as e:
-            print(f"✗ Download failed: {e}")
-            state.status = RsVideoTranscodeStatus.FAILED
-            storage.set_state(job_id, state)
-            return
-        
-        # Probe duration
-        duration_s = probe_duration(src)
-        print(f"Video duration: {duration_s:.2f}s" if duration_s else "Duration unknown")
-        
-        # Get output path
-        dst = storage.get_file_path(job_id, f"output{job.request.format.to_extension()}")
-        
-        # Build FFmpeg command
-        cmd = build_ffmpeg_command(job, src, dst, caps)
-        
-        print(f"\n=== FFmpeg Command ===")
-        print(" ".join(shlex.quote(arg) for arg in cmd))
-        
-        # Update state - encoding starting
-        state.status = RsVideoTranscodeStatus.PROCESSING
-        state.progress = 0.0
-        storage.set_state(job_id, state)
-        
-        # Run FFmpeg
-        success = run_ffmpeg_with_progress(cmd, duration_s, job_id, storage)
-        
-        if success:
-            output_size = os.path.getsize(dst) if os.path.exists(dst) else 0
-            print(f"\n✓ Encoding complete: {output_size / (1024*1024):.2f} MB")
+    
+    # Probe duration
+    duration_s = probe_duration(src)
+    print(f"Video duration: {duration_s:.2f}s" if duration_s else "Duration unknown")
+    
+    # Get output path
+    dst = storage.get_file_path(job_id, f"output{job.request.format.to_extension()}")
+    
+    # Build FFmpeg command
+    cmd = build_ffmpeg_command(job, src, dst, caps)
+    
+    print(f"\n=== FFmpeg Command ===")
+    print(" ".join(shlex.quote(arg) for arg in cmd))
+    
+    # Update state - encoding starting
+    state.status = RsVideoTranscodeStatus.PROCESSING
+    state.progress = 0.0
+    storage.set_state(job_id, state)
+    
+    # Run FFmpeg
+    success = run_ffmpeg_with_progress(cmd, duration_s, job_id, storage)
+    
+    if success:
+        output_size = os.path.getsize(dst) if os.path.exists(dst) else 0
+        print(f"\n✓ Encoding complete: {output_size / (1024*1024):.2f} MB")
 
-            # IMPORTANT: Commit volume so file is visible to other functions
-            storage.commit()
-            print("✓ Volume committed")
-            # Wait a moment for sync (Modal volumes can have slight delay)
-            time.sleep(2)
-            
-            # Verify file is still there after commit
-            if os.path.exists(dst):
-                print(f"✓ File verified after commit: {dst}")
-            else:
-                print(f"✗ WARNING: File disappeared after commit!")
-
-
-            state.status = RsVideoTranscodeStatus.COMPLETED
-            state.progress = 100.0
-            state.filename = f"output{job.request.format.to_extension()}"
-            state.path = dst
-            storage.set_state(job_id, state)
-
+        # IMPORTANT: Commit volume so file is visible to other functions
+        storage.commit()
+        print("✓ Volume committed")
+        # Wait a moment for sync (Modal volumes can have slight delay)
+        time.sleep(2)
+        
+        # Verify file is still there after commit
+        if os.path.exists(dst):
+            print(f"✓ File verified after commit: {dst}")
         else:
-            print("\n✗ Encoding failed")
-            state.status = RsVideoTranscodeStatus.FAILED
-            storage.set_state(job_id, state)
+            print(f"✗ WARNING: File disappeared after commit!")
+
+
+        state.status = RsVideoTranscodeStatus.COMPLETED
+        state.progress = 100.0
+        state.filename = f"output{job.request.format.to_extension()}"
+        state.path = dst
+        storage.set_state(job_id, state)
+
+    else:
+        print("\n✗ Encoding failed")
+        state.status = RsVideoTranscodeStatus.FAILED
+        storage.set_state(job_id, state)
 
 
 def probe_duration(path: str) -> Optional[float]:
@@ -607,6 +557,148 @@ def run_ffmpeg_with_progress(
         state.status = RsVideoTranscodeStatus.FAILED
         storage.set_state(job_id, state)
         print(f"\n✗ Error: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+
+
+
+def download_with_resume(
+    url: str,
+    output_path: str,
+    job_id: str,
+    storage: StorageBackend
+) -> bool:
+    """
+    Download file to volume with resume support
+    Returns True on success, False on failure
+    """
+    storage.commit
+    # Check if partial download exists
+    resume_position = 0
+    if os.path.exists(output_path):
+        resume_position = os.path.getsize(output_path)
+        print(f"Found partial download: {resume_position / (1024*1024):.2f} MB")
+    
+    headers = {}
+    if resume_position > 0:
+        # Request remaining bytes
+        headers['Range'] = f'bytes={resume_position}-'
+        print(f"Resuming download from byte {resume_position}")
+    
+    try:
+        print(f"\nDownloading from: {url}")
+        
+        with requests.get(url, stream=True, timeout=60, headers=headers) as r:
+            # Check if range request was accepted
+            if resume_position > 0 and r.status_code == 206:
+                print("✓ Server supports resume - continuing download")
+                mode = "ab"  # Append mode
+            elif resume_position > 0 and r.status_code == 200:
+                print("⚠ Server doesn't support resume - starting from beginning")
+                resume_position = 0
+                mode = "wb"  # Overwrite mode
+            elif r.status_code == 200:
+                mode = "wb"  # New download
+            else:
+                r.raise_for_status()
+                return False
+            
+            # Get total size
+            if r.status_code == 206:
+                # Parse Content-Range header: "bytes 1000-2000/5000"
+                content_range = r.headers.get('Content-Range', '')
+                if content_range:
+                    total_size = int(content_range.split('/')[-1])
+                else:
+                    total_size = None
+            else:
+                content_length = r.headers.get('Content-Length')
+                total_size = int(content_length) if content_length else None
+            
+            if total_size:
+                print(f"Total file size: {total_size / (1024*1024):.2f} MB")
+            else:
+                print("File size: unknown")
+            
+            downloaded = resume_position
+            last_update = time.time()
+            last_commit = time.time()
+            chunk_count = 0
+            
+            with open(output_path, mode) as f:
+                for chunk in r.iter_content(chunk_size=1 << 20):  # 1MB chunks
+                    # Check for cancellation
+                    if storage.is_cancelled(job_id):
+                        print("✗ Download cancelled by user")
+                        return False
+                    
+                    if chunk:
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        chunk_count += 1
+                        
+                        now = time.time()
+                        
+                        # Commit volume every 10 chunks (10MB) to ensure data is persisted
+                        if chunk_count % 10 == 0:
+                            f.flush()  # Flush to disk
+                            os.fsync(f.fileno())  # Force write to disk
+                            
+                            # Commit volume every 30 seconds
+                            if now - last_commit > 30:
+                                storage.commit()
+                                print(f"  Volume committed at {downloaded / (1024*1024):.1f} MB")
+                                last_commit = now
+                        
+                        # Update progress
+                        if now - last_update > 0.5:
+                            if total_size:
+                                download_pct = min(99, int((downloaded / total_size) * 100))
+                                mb_downloaded = downloaded / (1024*1024)
+                                mb_total = total_size / (1024*1024)
+                                
+                                print(f"Downloaded: {download_pct}% ({mb_downloaded:.1f} / {mb_total:.1f} MB)")
+                                
+                                # Get current state and update
+                                state = storage.get_state(job_id) or default_state(job_id)
+                                state.progress = download_pct
+                                state.status = RsVideoTranscodeStatus.DOWNLOADING
+                                storage.set_state(job_id, state)
+                            else:
+                                mb_downloaded = downloaded / (1024*1024)
+                                print(f"Downloaded: {mb_downloaded:.1f} MB")
+                            
+                            last_update = now
+            
+            # Final flush and commit
+            state = storage.get_state(job_id) or default_state(job_id)
+            state.progress = 100
+            state.status = RsVideoTranscodeStatus.DOWNLOADING
+            storage.set_state(job_id, state)
+            print(f"✓ Download complete: {downloaded / (1024*1024):.2f} MB")
+            storage.commit()
+            print("✓ Volume committed")
+            
+            return True
+    
+    except requests.RequestException as e:
+        print(f"✗ Download failed: {e}")
+        # Don't delete partial file - can be resumed
+        print(f"Partial file kept at: {output_path}")
+        
+        state = storage.get_state(job_id) or default_state(job_id)
+        state.status = RsVideoTranscodeStatus.FAILED
+        storage.set_state(job_id, state)
+        
+        return False
+    
+    except Exception as e:
+        print(f"✗ Unexpected error during download: {e}")
+        state = storage.get_state(job_id) or default_state(job_id)
+        state.status = RsVideoTranscodeStatus.FAILED
+        storage.set_state(job_id, state)
         import traceback
         traceback.print_exc()
         return False

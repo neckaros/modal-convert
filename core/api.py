@@ -4,14 +4,14 @@ from datetime import datetime
 from typing import List, Optional
 import uuid
 import os
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, Response
 from fastapi.responses import StreamingResponse
 import asyncio
 import json
 
 from pydantic import BaseModel, ConfigDict, Field
 from rs_common_interfaces_py import RsAudio, RsVideoCodec, RsVideoFormat, VideoConvertJob, RsVideoTranscodeJobStatus, RsVideoTranscodeStatus
-from .storage import StorageBackend
+from .storage import StorageBackend, default_state
 from pydantic.alias_generators import to_camel
 
 class RsVideoCapabilities(BaseModel):
@@ -49,7 +49,7 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
         state = RsVideoTranscodeJobStatus(
                 id=job_id,
                 status=RsVideoTranscodeStatus.PENDING,
-                progress=75.5,
+                progress=0,
                 createdAt=time_in_ms(),
                 deletedAt=None
             )
@@ -74,32 +74,201 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
             raise HTTPException(status_code=404, detail="Unknown job_id")
         return {"url": f"/{job_id}/download"}
     
-    
-    @api.get("/{job_id}/download")
-    async def download(job_id: str, background_tasks: BackgroundTasks):
-        data = storage.get_state(job_id)
-        if not data or data.status != RsVideoTranscodeStatus.COMPLETED:
-            raise HTTPException(status_code=404, detail="Not ready")
+
+    async def get_file_info(job_id: str):
+        """Helper to get file info (shared between HEAD and GET)"""
         
+        # Get state
+        data = storage.get_state(job_id)
+        
+        if not data:
+            raise HTTPException(status_code=404, detail="Job not found")
+        
+        # Check status
+        status = data.status
+        
+        if status == RsVideoTranscodeStatus.CANCELED:
+            raise HTTPException(status_code=410, detail="Job was cancelled")
+        
+        if status == RsVideoTranscodeStatus.FAILED:
+            raise HTTPException(status_code=500, detail="Job failed")
+        
+        if status != RsVideoTranscodeStatus.COMPLETED:
+            raise HTTPException(
+                status_code=404, 
+                detail=f"Not ready, current status: {status}"
+            )
+        
+        # Get file info
         path = data.path
         name = data.filename
-       
-        if not path or not name or not storage.file_exists(path):
-            raise HTTPException(status_code=404, detail=f"File missing {path} (name {name})")
         
-        def file_iter():
-            with open(path, "rb") as f:
-                while True:
-                    chunk = f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    yield chunk
-        mime = RsVideoFormat.from_filename(name).as_mime()
-        headers = {"Content-Disposition": f"attachment; filename={name}"}
-        background_tasks.add_task(os.unlink, path)
-        data.deleted_at = time_in_ms()
-        background_tasks.add_task(storage.set_state, job_id, data)
-        return StreamingResponse(file_iter(), media_type=mime, headers=headers)
+        if not path:
+            raise HTTPException(status_code=404, detail="File path not set")
+        if not name:
+            raise HTTPException(status_code=404, detail="Filename not set")
+        
+        # Check if file exists
+        if not storage.file_exists(path):
+            raise HTTPException(
+                status_code=404,
+                detail=f"File not found. It may have been deleted."
+            )
+        
+        # Get file size
+        file_size = os.path.getsize(path)
+        
+        # Determine MIME type based on extension
+        mime_type = "video/mp4"
+        if name.endswith(".mkv"):
+            mime_type = "video/x-matroska"
+        elif name.endswith(".webm"):
+            mime_type = "video/webm"
+        
+        return {
+            "path": path,
+            "name": name,
+            "size": file_size,
+            "mime_type": mime_type
+        }
+
+    @api.get("/{job_id}/clean")
+    async def clean(job_id: str):
+        """Clear all files related to this job"""
+        
+        try:
+            
+            data = storage.get_state(job_id) or default_state(job_id)
+            fodler_path = storage.get_job_path(job_id)
+            storage.delete_directory(fodler_path)
+            data.deleted_at = time_in_ms()
+            storage.set_state(job_id, data)
+
+            return data
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+
+
+    @api.head("/{job_id}/download")
+    async def download_head(job_id: str):
+        """Get file metadata without downloading (HEAD method)"""
+        try:
+            info = await get_file_info(job_id)
+            
+            headers = {
+                "Content-Length": str(info["size"]),
+                "Content-Type": info["mime_type"],
+                "Content-Disposition": f'attachment; filename="{info["name"]}"',
+                "Accept-Ranges": "bytes",  # Indicate range requests are supported
+                "X-File-Name": info["name"],
+                "X-File-Size": str(info["size"]),
+            }
+            
+            return Response(status_code=200, headers=headers)
+            
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+
+
+    
+    
+    @api.get("/{job_id}/download")
+    async def download_get(job_id: str, request: Request):
+        """Download the converted file (GET method) with streaming support"""
+        try:
+            
+            data = storage.get_state(job_id)
+            if not data or data.status != RsVideoTranscodeStatus.COMPLETED:
+                raise HTTPException(status_code=404, detail="Not ready")
+            info = await get_file_info(job_id)
+            
+            path = info["path"]
+            file_size = info["size"]
+            
+            # Handle range requests for resumable downloads
+            range_header = request.headers.get("range")
+            
+            if range_header:
+                # Parse range header (e.g., "bytes=0-1023")
+                range_match = range_header.replace("bytes=", "").split("-")
+                start = int(range_match[0]) if range_match[0] else 0
+                end = int(range_match[1]) if len(range_match) > 1 and range_match[1] else file_size - 1
+                
+                # Validate range
+                if start >= file_size or end >= file_size or start > end:
+                    raise HTTPException(
+                        status_code=416,
+                        detail="Requested range not satisfiable",
+                        headers={"Content-Range": f"bytes */{file_size}"}
+                    )
+                
+                length = end - start + 1
+                
+                def range_file_iter():
+                    """Stream a range of the file"""
+                    with open(path, "rb") as f:
+                        f.seek(start)
+                        remaining = length
+                        chunk_size = 1024 * 1024  # 1MB chunks
+                        
+                        while remaining > 0:
+                            chunk = f.read(min(chunk_size, remaining))
+                            if not chunk:
+                                break
+                            remaining -= len(chunk)
+                            yield chunk
+                
+                headers = {
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Content-Length": str(length),
+                    "Content-Type": info["mime_type"],
+                    "Content-Disposition": f'attachment; filename="{info["name"]}"',
+                    "Accept-Ranges": "bytes",
+                }
+                
+                return StreamingResponse(
+                    range_file_iter(),
+                    status_code=206,  # Partial Content
+                    headers=headers,
+                    media_type=info["mime_type"]
+                )
+            
+            else:
+                # Full file streaming
+                def file_iter():
+                    """Stream the entire file in chunks"""
+                    chunk_size = 1024 * 1024  # 1MB chunks
+                    
+                    with open(path, "rb") as f:
+                        while True:
+                            chunk = f.read(chunk_size)
+                            if not chunk:
+                                break
+                            yield chunk
+                
+                headers = {
+                    "Content-Length": str(file_size),
+                    "Content-Type": info["mime_type"],
+                    "Content-Disposition": f'attachment; filename="{info["name"]}"',
+                    "Accept-Ranges": "bytes",
+                }
+
+                
+                return StreamingResponse(
+                    file_iter(),
+                    status_code=200,
+                    headers=headers,
+                    media_type=info["mime_type"]
+                )
+        
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Error downloading file: {str(e)}")
+    
+    return api
     
     @api.get("/progress/{job_id}/events")
     async def sse_progress(job_id: str):
