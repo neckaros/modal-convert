@@ -772,7 +772,7 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.115.0" },
     { name = "modal", specifier = ">=0.69.0" },
     { name = "requests", specifier = ">=2.32.0" },
-    { name = "rs-common-interfaces-py", specifier = ">=0.1.2" },
+    { name = "rs-common-interfaces-py", specifier = ">=0.1.7" },
 ]
 
 [package.metadata.requires-dev]
@@ -1386,14 +1386,14 @@ wheels = [
 
 [[package]]
 name = "rs-common-interfaces-py"
-version = "0.1.2"
+version = "0.1.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/80/52/c614c8b4cd68630c7b0745277484255b2832bda13a8763914e05c9e0e603/rs_common_interfaces_py-0.1.2.tar.gz", hash = "sha256:d913204a0453cd7ad39c85ccfa11e30cbfa88b31e494763ff1b68c09323b014d", size = 23121, upload-time = "2025-10-22T09:11:17.754Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/39/4a67d205ec6f359cdfe1433097a99ba9b816ea2c63691f694421f6cc2d24/rs_common_interfaces_py-0.1.7.tar.gz", hash = "sha256:1931d4171e116cf987a100812d8b49d7ecff29ad28fad1b9f522b9ceb4b2e3a0", size = 23531, upload-time = "2025-10-23T14:43:48.075Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fe/a6/8830afad818082e1b061504a1a0bb5dec48c1617302d96143b84a4f9a68d/rs_common_interfaces_py-0.1.2-py3-none-any.whl", hash = "sha256:8316377979a201cff12af37e474e24add7d885f1707aa47ff4f48251b8cdb37b", size = 7844, upload-time = "2025-10-22T09:11:16.515Z" },
+    { url = "https://files.pythonhosted.org/packages/20/3c/1e9f51b3a242688ec836867885961e88f1929163d929c8aff384b1cd1529/rs_common_interfaces_py-0.1.7-py3-none-any.whl", hash = "sha256:0dcdb68bc2125a37d6260e2bd28dc99e00d2f04e699094c95e7ce9c3e61e7c94", size = 8375, upload-time = "2025-10-23T14:43:46.991Z" },
 ]
 
 [[package]]

@@ -6,18 +6,27 @@ import os
 import json
 import tempfile
 from pathlib import Path
+from rs_common_interfaces_py import RsVideoTranscodeJobStatus, RsVideoTranscodeStatus
 
-
+def default_state(job_id: str) -> RsVideoTranscodeJobStatus:
+    """Generate default job state"""
+    return RsVideoTranscodeJobStatus(
+        id=job_id,
+        status=RsVideoTranscodeStatus.PENDING,
+        progress=0.0,
+        createdAt=0,
+        deletedAt=None
+    )
 class StorageBackend(ABC):
     """Abstract storage for state and files"""
     
     @abstractmethod
-    def get_state(self, job_id: str) -> Optional[Dict[str, Any]]:
+    def get_state(self, job_id: str) -> Optional[RsVideoTranscodeJobStatus]:
         """Get job state"""
         pass
     
     @abstractmethod
-    def set_state(self, job_id: str, data: Dict[str, Any]):
+    def set_state(self, job_id: str, data: RsVideoTranscodeJobStatus):
         """Set job state"""
         pass
     
@@ -57,15 +66,17 @@ class LocalStorage(StorageBackend):
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.files_dir.mkdir(parents=True, exist_ok=True)
     
-    def get_state(self, job_id: str) -> Optional[Dict[str, Any]]:
+    def get_state(self, job_id: str) -> Optional[RsVideoTranscodeJobStatus]:
         state_file = self.state_dir / f"{job_id}.json"
         if not state_file.exists():
             return None
-        return json.loads(state_file.read_text())
+        data = json.loads(state_file.read_text())
+        return RsVideoTranscodeJobStatus.model_validate(data)
     
-    def set_state(self, job_id: str, data: Dict[str, Any]):
+    def set_state(self, job_id: str, data: RsVideoTranscodeJobStatus):
         state_file = self.state_dir / f"{job_id}.json"
-        state_file.write_text(json.dumps(data))
+        json_str = data.model_dump_json(by_alias=True, indent=2)
+        state_file.write_text(json_str)
     
     def list_jobs(self) -> Iterator[str]:
         for f in self.state_dir.glob("*.json"):
@@ -99,11 +110,23 @@ class ModalStorage(StorageBackend):
         self.volume = volume_obj
         self.volume_path = volume_path
     
-    def get_state(self, job_id: str) -> Optional[Dict[str, Any]]:
-        return self.dict.get(job_id)
+    def get_state(self, job_id: str) -> Optional[RsVideoTranscodeJobStatus]:
+        """Get job state and deserialize to Pydantic model"""
+        data = self.dict.get(job_id)
+        if data is None:
+            return None
+        
+        # Convert dict to Pydantic model
+        try:
+            return RsVideoTranscodeJobStatus.model_validate(data)
+        except Exception as e:
+            print(f"Error deserializing state for {job_id}: {e}")
+            return None
     
-    def set_state(self, job_id: str, data: Dict[str, Any]):
-        self.dict[job_id] = data
+    def set_state(self, job_id: str, data: RsVideoTranscodeJobStatus):
+        """Serialize Pydantic model and save to Dict"""
+        # Convert Pydantic model to dict (with aliases for camelCase)
+        self.dict[job_id] = data.model_dump(by_alias=True, mode='json')
     
     def list_jobs(self) -> Iterator[str]:
         return iter(self.dict.keys())
@@ -114,6 +137,7 @@ class ModalStorage(StorageBackend):
         return f"{job_dir}/{filename}"
     
     def file_exists(self, path: str) -> bool:
+        self.volume.reload()
         return os.path.exists(path)
     
     def delete_file(self, path: str):

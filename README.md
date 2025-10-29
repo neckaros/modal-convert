@@ -4,6 +4,9 @@
 uv run modal token new
 
 uv run modal serve main.py
+
+
+uv run modal deploy main.py   
 ```
 
 # Local

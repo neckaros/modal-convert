@@ -15,7 +15,6 @@ def worker_func(job_id, job):
     thread = threading.Thread(
         target=transcode_video,
         args=(job_id, job, storage),
-        kwargs={"use_gpu": False},  # Set to True if you have local GPU
         daemon=True
     )
     thread.start()
