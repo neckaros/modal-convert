@@ -36,7 +36,12 @@ def time_in_ms() -> int:
     image=image,
     gpu="L4",
     volumes={"/vol": out_vol},
-    timeout=60 * 60 * 2,
+    timeout=60 * 60 * 4,
+    retries=modal.Retries(
+        max_retries=3,  # Retry up to 3 times
+        backoff_coefficient=2.0,  # Exponential backoff: 1s, 2s, 4s
+        initial_delay=1.0
+    )
 )
 def transcode_worker(job_id: str, job):
     """Modal worker wrapper"""
@@ -98,7 +103,12 @@ def cleanup_old_files():
 @app.function(
     image=image,
     volumes={"/vol": out_vol},
-    timeout=60 * 20,
+    timeout=60 * 60,
+    retries=modal.Retries(
+        max_retries=3,  # Retry up to 3 times
+        backoff_coefficient=2.0,  # Exponential backoff: 1s, 2s, 4s
+        initial_delay=1.0
+    )
 )
 # Create and expose FastAPI app
 def process_copy(job_id: str, job: VideoConvertJob):
@@ -116,9 +126,82 @@ def worker_func(job_id: str, job: VideoConvertJob):
     process_copy.spawn(job_id, job)
 
 api = create_app(storage, worker_func,capabilities_func=get_hardware_capabilities,  # GPU detection function
-    cache_dict=capabilities_cache)
+    cache_dict=capabilities_cache, download_url_base="https://arnaud-jezequel--download.modal.run")
 
-@app.function(image=image, volumes={"/vol": out_vol})
+@app.function(image=image, volumes={"/vol": out_vol}, timeout=60 * 60)
 @modal.asgi_app()
 def fastapi_app():
     return api
+
+
+
+@app.function(
+    image=image,
+    volumes={"/vol": out_vol},
+    timeout=300,  # 1 hour timeout for large downloads
+    memory=512,  # Less memory needed
+)
+@modal.fastapi_endpoint(method="GET", label="download")
+def download_endpoint(job_id: str):
+    """
+    Direct download endpoint - serves files without timeout issues.
+    Access at: https://[workspace]--av1-background-converter-download.modal.run?job_id=xxx
+    """
+    from fastapi.responses import FileResponse, JSONResponse
+    import os
+    
+    print(f"=== Download request for job: {job_id} ===")
+    
+    # Reload volume to see latest files
+    out_vol.reload()
+    
+    # Get job state from Dict
+    state_data = progress_kv.get(job_id)
+    
+    if not state_data:
+        print(f"✗ Job not found: {job_id}")
+        return JSONResponse(
+            content={"error": "Job not found"},
+            status_code=404
+        )
+    
+    status = state_data.get("status")
+    print(f"Job status: {status}")
+    
+    if status != "completed":
+        return JSONResponse(
+            content={"error": f"Job not ready, status: {status}"},
+            status_code=404
+        )
+    
+    # Get file info
+    file_path = state_data.get("path")
+    file_name = state_data.get("filename", "output.mp4")
+    
+    if not file_path:
+        print(f"✗ No file path in state")
+        return JSONResponse(
+            content={"error": "File path not set"},
+            status_code=404
+        )
+    
+    if not os.path.exists(file_path):
+        print(f"✗ File not found at: {file_path}")
+        return JSONResponse(
+            content={"error": "File not found on storage"},
+            status_code=404
+        )
+    
+    file_size = os.path.getsize(file_path)
+    print(f"✓ Serving file: {file_path} ({file_size / (1024*1024):.2f} MB)")
+    
+    # FileResponse handles streaming, range requests, etc. automatically
+    return FileResponse(
+        path=file_path,
+        filename=file_name,
+        media_type="video/mp4",
+        headers={
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "public, max-age=3600",
+        }
+    )

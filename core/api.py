@@ -32,7 +32,7 @@ def time_in_ms() -> int:
     """Get current time in milliseconds"""
     return int(asyncio.get_event_loop().time() * 1000)
 def create_app(storage: StorageBackend, worker_func, capabilities_func=None, 
-    cache_dict=None) -> FastAPI:
+    cache_dict=None, download_url_base=None) -> FastAPI:
     """Create FastAPI app with injected storage and worker"""
     
     api = FastAPI(title="RS Video Converter API")
@@ -70,9 +70,20 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
     @api.get("/{job_id}/link")
     async def link(job_id: str):
         data = storage.get_state(job_id)
+        infos = await get_file_info(job_id=job_id)
         if not data:
             raise HTTPException(status_code=404, detail="Unknown job_id")
-        return {"url": f"/{job_id}/download"}
+        
+
+        if download_url_base:
+            # Modal deployment - use provided base URL
+            download_url = f"{download_url_base}?job_id={job_id}"
+        else:
+            # Local - use the regular download endpoint
+            download_url = f"/{job_id}/download"
+
+        print(f"download_url: {download_url}")
+        return {"url": download_url, "mime": infos["mime_type"], "size": infos["size"]}
     
 
     async def get_file_info(job_id: str):
@@ -186,6 +197,19 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
             
             path = info["path"]
             file_size = info["size"]
+
+            print(f"=== Starting download ===")
+            print(f"Path: {path}")
+            print(f"Size: {file_size} bytes ({file_size / (1024*1024):.2f} MB)")
+            
+            # Verify file one more time right before streaming
+            if not os.path.exists(path):
+                raise HTTPException(status_code=404, detail="File vanished before streaming")
+            
+            actual_size = os.path.getsize(path)
+            if actual_size != file_size:
+                print(f"WARNING: Size changed! Expected {file_size}, got {actual_size}")
+                file_size = actual_size
             
             # Handle range requests for resumable downloads
             range_header = request.headers.get("range")
