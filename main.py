@@ -1,6 +1,7 @@
 # main.py
 """Modal deployment entry point"""
 import asyncio
+import os
 import threading
 import modal
 from core.storage import ModalStorage, default_state
@@ -18,7 +19,7 @@ image = (
     .add_local_python_source("core")
 )
 
-out_vol = modal.Volume.from_name("av1-output", create_if_missing=True)
+out_vol = modal.Volume.from_name("av1-output", create_if_missing=True, version=2)
 progress_kv = modal.Dict.from_name("av1-progress", create_if_missing=True)
 capabilities_cache = modal.Dict.from_name("capabilities-cache", create_if_missing=True)
 
@@ -45,8 +46,32 @@ def time_in_ms() -> int:
 )
 def transcode_worker(job_id: str, job):
     """Modal worker wrapper"""
-    transcode_video(job_id, job, storage)
-
+    current_attempt = int(os.environ.get("MODAL_TASK_ATTEMPT", "0"))
+    max_attempts = 4 # Max retries + 1
+    try:
+        transcode_video(job_id, job, storage)
+    except Exception as e:
+        print(f"✗ Worker failed on attempt {current_attempt + 1}: {e}")
+        
+        # Check if this is the final retry
+        is_final_attempt = current_attempt >= (max_attempts - 1)
+        
+        state = storage.get_state(job_id)
+        if state:
+            if is_final_attempt:
+                # All retries exhausted
+                state.status = RsVideoTranscodeStatus.FAILED
+                print(f"⚠ ALL RETRIES EXHAUSTED for job {job_id}")
+                
+                # Do cleanup or notification here
+                job_dir = storage.get_job_path(job_id)
+                storage.delete_directory(job_dir)
+            
+            storage.set_state(job_id, state)
+            storage.commit()
+        
+        # Re-raise to trigger Modal retry (unless it's the final attempt)
+        raise
 # GPU function to detect capabilities
 @app.function(
     image=image,
@@ -113,13 +138,43 @@ def cleanup_old_files():
 # Create and expose FastAPI app
 def process_copy(job_id: str, job: VideoConvertJob):
     """Wrapper that spawns Modal function"""
-    state = storage.get_state(job_id) or default_state(job_id)
-    state.status = RsVideoTranscodeStatus.PENDING
-    storage.set_state(job_id=job_id, data=state)
+    current_attempt = int(os.environ.get("MODAL_TASK_ATTEMPT", "0"))
+    max_attempts = 4 # Max retries + 1
+    print(f"=== Attempt {current_attempt + 1}/{max_attempts} for job {job_id} ===")
     
-    dst = storage.get_file_path(job_id, "input")
-    download_with_resume(url=job.source.url, output_path=dst, job_id=job_id, storage=storage)
-    transcode_worker.spawn(job_id, job)
+    try:
+        state = storage.get_state(job_id) or default_state(job_id)
+        state.status = RsVideoTranscodeStatus.PENDING
+        storage.set_state(job_id=job_id, data=state)
+        
+        dst = storage.get_file_path(job_id, "input")
+        success = download_with_resume(url=job.source.url, output_path=dst, job_id=job_id, storage=storage)
+        if not success:
+            raise Exception(f"Download failed for job {job_id}")
+        transcode_worker.spawn(job_id, job)
+    except Exception as e:
+        print(f"✗ Worker failed on attempt {current_attempt + 1}: {e}")
+        
+        # Check if this is the final retry
+        is_final_attempt = current_attempt >= (max_attempts - 1)
+        
+        state = storage.get_state(job_id)
+        if state:
+            if is_final_attempt:
+                # All retries exhausted
+                state.status = RsVideoTranscodeStatus.FAILED
+                print(f"⚠ ALL RETRIES EXHAUSTED for job {job_id}")
+                
+                # Do cleanup or notification here
+                job_dir = storage.get_job_path(job_id)
+                storage.delete_directory(job_dir)
+            
+            storage.set_state(job_id, state)
+            storage.commit()
+        
+        # Re-raise to trigger Modal retry (unless it's the final attempt)
+        raise
+
 
 def worker_func(job_id: str, job: VideoConvertJob):
     """Run worker in background thread"""
