@@ -193,7 +193,7 @@ def fastapi_app():
 @app.function(
     image=image,
     volumes={"/vol": out_vol},
-    timeout=300,  # 1 hour timeout for large downloads
+    timeout=60 * 20,  # 20 minute timeout for large downloads
     memory=512,  # Less memory needed
 )
 @modal.fastapi_endpoint(method="GET", label="download")
