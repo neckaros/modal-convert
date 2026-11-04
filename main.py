@@ -1,8 +1,7 @@
 # main.py
 """Modal deployment entry point"""
-import asyncio
 import os
-import threading
+import time
 import modal
 from core.storage import ModalStorage, default_state
 from core.worker import download_with_resume, transcode_video, detect_encoder_capabilities
@@ -22,6 +21,18 @@ image = (
 out_vol = modal.Volume.from_name("av1-output", create_if_missing=True, version=2)
 progress_kv = modal.Dict.from_name("av1-progress", create_if_missing=True)
 capabilities_cache = modal.Dict.from_name("capabilities-cache", create_if_missing=True)
+# Per-job bookkeeping kept out of progress_kv (whose keys are job ids):
+# attempt counters and the ids of the spawned Modal calls.
+attempts_kv = modal.Dict.from_name("av1-attempts", create_if_missing=True)
+calls_kv = modal.Dict.from_name("av1-calls", create_if_missing=True)
+
+# Modal retries: max_retries + the first attempt
+MAX_ATTEMPTS = 4
+RETRIES = modal.Retries(
+    max_retries=MAX_ATTEMPTS - 1,
+    backoff_coefficient=2.0,  # Exponential backoff: 1s, 2s, 4s
+    initial_delay=1.0,
+)
 
 app = modal.App("av1-background-converter", image=image)
 
@@ -29,8 +40,34 @@ app = modal.App("av1-background-converter", image=image)
 storage = ModalStorage(progress_kv, out_vol)
 
 def time_in_ms() -> int:
-    """Get current time in milliseconds"""
-    return int(asyncio.get_event_loop().time() * 1000)
+    """Get current wall-clock time in milliseconds"""
+    return int(time.time() * 1000)
+
+
+def next_attempt(job_id: str, stage: str) -> int:
+    """Count the attempts of a stage ourselves: Modal does not expose the retry number."""
+    key = f"{job_id}:{stage}"
+    attempt = int(attempts_kv.get(key, 0)) + 1
+    attempts_kv[key] = attempt
+    return attempt
+
+
+def record_call(job_id: str, stage: str, call_id: str):
+    calls = dict(calls_kv.get(job_id) or {})
+    calls[stage] = call_id
+    calls_kv[job_id] = calls
+
+
+def handle_stage_failure(job_id: str, stage: str, attempt: int, error: Exception):
+    """Mark the job failed when the last Modal retry of a stage fails."""
+    print(f"✗ {stage} failed on attempt {attempt}/{MAX_ATTEMPTS}: {error}")
+    if attempt < MAX_ATTEMPTS:
+        return
+    print(f"⚠ ALL RETRIES EXHAUSTED for job {job_id}")
+    state = storage.get_state(job_id) or default_state(job_id)
+    state.status = RsVideoTranscodeStatus.FAILED
+    storage.set_state(job_id, state)
+    storage.delete_directory(storage.get_job_path(job_id))
 
 # Worker function (Modal-decorated)
 @app.function(
@@ -38,40 +75,20 @@ def time_in_ms() -> int:
     gpu="L4",
     volumes={"/vol": out_vol},
     timeout=60 * 60 * 4,
-    retries=modal.Retries(
-        max_retries=3,  # Retry up to 3 times
-        backoff_coefficient=2.0,  # Exponential backoff: 1s, 2s, 4s
-        initial_delay=1.0
-    )
+    retries=RETRIES,
 )
 def transcode_worker(job_id: str, job):
     """Modal worker wrapper"""
-    current_attempt = int(os.environ.get("MODAL_TASK_ATTEMPT", "0"))
-    max_attempts = 4 # Max retries + 1
+    attempt = next_attempt(job_id, "transcode")
+    print(f"=== Transcode attempt {attempt}/{MAX_ATTEMPTS} for job {job_id} ===")
     try:
         transcode_video(job_id, job, storage)
     except Exception as e:
-        print(f"✗ Worker failed on attempt {current_attempt + 1}: {e}")
-        
-        # Check if this is the final retry
-        is_final_attempt = current_attempt >= (max_attempts - 1)
-        
-        state = storage.get_state(job_id)
-        if state:
-            if is_final_attempt:
-                # All retries exhausted
-                state.status = RsVideoTranscodeStatus.FAILED
-                print(f"⚠ ALL RETRIES EXHAUSTED for job {job_id}")
-                
-                # Do cleanup or notification here
-                job_dir = storage.get_job_path(job_id)
-                storage.delete_directory(job_dir)
-            
-            storage.set_state(job_id, state)
-            storage.commit()
-        
+        handle_stage_failure(job_id, "transcode", attempt, e)
         # Re-raise to trigger Modal retry (unless it's the final attempt)
         raise
+
+
 # GPU function to detect capabilities
 @app.function(
     image=image,
@@ -101,10 +118,8 @@ def get_hardware_capabilities() -> dict:
 )
 def cleanup_old_files():
     """Delete old undownloaded files"""
-    import time
-    
     RETENTION_HOURS = 24
-    cutoff_time = time.time() - (RETENTION_HOURS * 3600)
+    cutoff_time = time_in_ms() - (RETENTION_HOURS * 3600 * 1000)
     deleted_count = 0
     
     for job_id in storage.list_jobs():
@@ -122,69 +137,120 @@ def cleanup_old_files():
             storage.delete_directory(folder_path)
             data.deleted_at = time_in_ms()
             storage.set_state(job_id, data)
+            attempts_kv.pop(f"{job_id}:copy", None)
+            attempts_kv.pop(f"{job_id}:transcode", None)
+            calls_kv.pop(job_id, None)
             deleted_count += 1
     
     storage.commit()
     print(f"Cleanup complete. Deleted {deleted_count} files.")
 
-# Cleanup job
+# Download the source on a CPU container, then hand over to the GPU worker
 @app.function(
     image=image,
     volumes={"/vol": out_vol},
     timeout=60 * 60,
-    retries=modal.Retries(
-        max_retries=3,  # Retry up to 3 times
-        backoff_coefficient=2.0,  # Exponential backoff: 1s, 2s, 4s
-        initial_delay=1.0
-    )
+    retries=RETRIES,
 )
-# Create and expose FastAPI app
 def process_copy(job_id: str, job: VideoConvertJob):
-    """Wrapper that spawns Modal function"""
-    current_attempt = int(os.environ.get("MODAL_TASK_ATTEMPT", "0"))
-    max_attempts = 4 # Max retries + 1
-    print(f"=== Attempt {current_attempt + 1}/{max_attempts} for job {job_id} ===")
-    
+    attempt = next_attempt(job_id, "copy")
+    print(f"=== Download attempt {attempt}/{MAX_ATTEMPTS} for job {job_id} ===")
+
     try:
         state = storage.get_state(job_id) or default_state(job_id)
         state.status = RsVideoTranscodeStatus.PENDING
         storage.set_state(job_id=job_id, data=state)
-        
+
         dst = storage.get_file_path(job_id, "input")
         success = download_with_resume(url=job.source.url, output_path=dst, job_id=job_id, storage=storage)
         if not success:
             raise Exception(f"Download failed for job {job_id}")
-        transcode_worker.spawn(job_id, job)
+
+        # Leave "downloading 100%" before the GPU worker starts: it can wait for a GPU.
+        state = storage.get_state(job_id) or default_state(job_id)
+        state.status = RsVideoTranscodeStatus.QUEUED
+        state.progress = 0.0
+        storage.set_state(job_id, state)
+
+        call = transcode_worker.spawn(job_id, job)
+        record_call(job_id, "transcode", call.object_id)
     except Exception as e:
-        print(f"✗ Worker failed on attempt {current_attempt + 1}: {e}")
-        
-        # Check if this is the final retry
-        is_final_attempt = current_attempt >= (max_attempts - 1)
-        
-        state = storage.get_state(job_id)
-        if state:
-            if is_final_attempt:
-                # All retries exhausted
-                state.status = RsVideoTranscodeStatus.FAILED
-                print(f"⚠ ALL RETRIES EXHAUSTED for job {job_id}")
-                
-                # Do cleanup or notification here
-                job_dir = storage.get_job_path(job_id)
-                storage.delete_directory(job_dir)
-            
-            storage.set_state(job_id, state)
-            storage.commit()
-        
+        handle_stage_failure(job_id, "copy", attempt, e)
         # Re-raise to trigger Modal retry (unless it's the final attempt)
         raise
 
 
 def worker_func(job_id: str, job: VideoConvertJob):
-    """Run worker in background thread"""
-    process_copy.spawn(job_id, job)
+    """Start the download stage"""
+    attempts_kv.pop(f"{job_id}:copy", None)
+    attempts_kv.pop(f"{job_id}:transcode", None)
+    calls_kv.pop(job_id, None)
+    call = process_copy.spawn(job_id, job)
+    record_call(job_id, "copy", call.object_id)
 
-api = create_app(storage, worker_func,capabilities_func=get_hardware_capabilities,  # GPU detection function
-    cache_dict=capabilities_cache, download_url_base="https://arnaud-jezequel--download.modal.run")
+
+TERMINAL_STATUSES = (
+    RsVideoTranscodeStatus.COMPLETED,
+    RsVideoTranscodeStatus.FAILED,
+    RsVideoTranscodeStatus.CANCELED,
+)
+CALL_CHECK_INTERVAL_S = 30
+_last_call_check: dict = {}
+
+
+async def call_has_died(call_id: str) -> bool:
+    """True when a spawned call ended in error (all retries failed, timeout or crash)."""
+    from modal.exception import FunctionTimeoutError, OutputExpiredError
+    from modal.exception import TimeoutError as ModalTimeoutError
+
+    try:
+        await modal.FunctionCall.from_id(call_id).get.aio(timeout=0)
+        return False  # finished successfully
+    except (FunctionTimeoutError, OutputExpiredError):
+        return True
+    except ModalTimeoutError:
+        return False  # still queued or running
+    except (modal.exception.ConnectionError, modal.exception.InternalError, OSError) as e:
+        print(f"⚠ Could not check call {call_id}: {e}")
+        return False
+    except Exception as e:
+        # The remote exception of the last attempt
+        print(f"✗ Call {call_id} failed: {e!r}")
+        return True
+
+
+async def reconcile_state(job_id: str, state: RsVideoTranscodeJobStatus) -> RsVideoTranscodeJobStatus:
+    """Fail jobs whose Modal call died without writing a final state.
+
+    A timeout kill or a crash skips the error handling of the workers, which would leave
+    the job on its last progress forever.
+    """
+    if state.status in TERMINAL_STATUSES:
+        _last_call_check.pop(job_id, None)
+        return state
+    now = time.monotonic()
+    if now - _last_call_check.get(job_id, 0) < CALL_CHECK_INTERVAL_S:
+        return state
+    _last_call_check[job_id] = now
+
+    calls = calls_kv.get(job_id) or {}
+    # The download call ends once it has spawned the transcode: check the latest stage.
+    call_id = calls.get("transcode") or calls.get("copy")
+    if not call_id or not await call_has_died(call_id):
+        return state
+
+    # Re-read: the worker may have written a final state meanwhile
+    state = storage.get_state(job_id) or state
+    if state.status not in TERMINAL_STATUSES:
+        print(f"⚠ Job {job_id} call {call_id} died without a final state: marking failed")
+        state.status = RsVideoTranscodeStatus.FAILED
+        storage.set_state(job_id, state)
+    return state
+
+
+api = create_app(storage, worker_func, capabilities_func=get_hardware_capabilities,  # GPU detection function
+    cache_dict=capabilities_cache, download_url_base="https://arnaud-jezequel--download.modal.run",
+    status_func=reconcile_state)
 
 @app.function(image=image, volumes={"/vol": out_vol}, timeout=60 * 60)
 @modal.asgi_app()

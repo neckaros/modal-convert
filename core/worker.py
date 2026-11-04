@@ -219,7 +219,13 @@ def transcode_video(
 ):
     """Core transcoding function - auto-detects hardware encoding"""
     src = storage.get_file_path(job_id, "input")
-    if not storage.file_exists(src):
+    # The download container committed the volume, but the file can take a moment to show up
+    for attempt in range(6):
+        if storage.file_exists(src):
+            break
+        print(f"Input file not visible yet (check {attempt + 1}/6), waiting...")
+        time.sleep(5)
+    else:
         raise HTTPException(status_code=500, detail=f"Error: input file at {src} not found")
     # Detect capabilities once
     caps = detect_encoder_capabilities()
@@ -955,6 +961,15 @@ def run_ffmpeg_with_progress(
 
 
 
+def range_is_complete(response, resume_position: int) -> bool:
+    """A 416 answer to `Range: bytes=N-` means N is past the end: complete if N is the size."""
+    content_range = response.headers.get('Content-Range', '')  # "bytes */<size>"
+    try:
+        return int(content_range.split('/')[-1]) == resume_position
+    except ValueError:
+        return False
+
+
 def download_with_resume(
     url: str,
     output_path: str,
@@ -989,87 +1004,92 @@ def download_with_resume(
             print(f"\n{'Retrying' if attempt > 0 else 'Starting'} download (attempt {attempt + 1}/{max_retries})")
 
             with requests.get(url, stream=True, timeout=(30, 300), headers=headers) as r:
-                if resume_position > 0 and r.status_code == 206:
-                    print("✓ Resuming download")
-                    mode = "ab"
-                elif resume_position > 0 and r.status_code == 200:
-                    print("⚠ Server doesn't support resume - restarting")
-                    resume_position = 0
-                    mode = "wb"
-                elif r.status_code == 200:
-                    mode = "wb"
+                if resume_position > 0 and r.status_code == 416 and range_is_complete(r, resume_position):
+                    # A previous attempt already downloaded the whole file
+                    print("✓ File already fully downloaded")
+                    downloaded = resume_position
                 else:
-                    r.raise_for_status()
-                    return False
+                    if resume_position > 0 and r.status_code == 206:
+                        print("✓ Resuming download")
+                        mode = "ab"
+                    elif resume_position > 0 and r.status_code == 200:
+                        print("⚠ Server doesn't support resume - restarting")
+                        resume_position = 0
+                        mode = "wb"
+                    elif r.status_code == 200:
+                        mode = "wb"
+                    else:
+                        r.raise_for_status()
+                        return False
 
-                # Get total size
-                if r.status_code == 206:
-                    content_range = r.headers.get('Content-Range', '')
-                    total_size = int(content_range.split('/')[-1]) if content_range else None
-                else:
-                    content_length = r.headers.get('Content-Length')
-                    total_size = int(content_length) if content_length else None
+                    # Get total size
+                    if r.status_code == 206:
+                        content_range = r.headers.get('Content-Range', '')
+                        total_size = int(content_range.split('/')[-1]) if content_range else None
+                    else:
+                        content_length = r.headers.get('Content-Length')
+                        total_size = int(content_length) if content_length else None
 
-                if total_size:
-                    print(f"Total size: {total_size / (1024*1024):.2f} MB")
+                    if total_size:
+                        print(f"Total size: {total_size / (1024*1024):.2f} MB")
 
-                downloaded = resume_position
-                last_update = time.time()
-                last_commit = time.time()
-                last_state_update = time.time()
-                chunk_count = 0
+                    downloaded = resume_position
+                    last_update = time.time()
+                    last_commit = time.time()
+                    last_state_update = time.time()
+                    chunk_count = 0
 
-                chunk_size = 4 * 1024 * 1024  # 4MB chunks
+                    chunk_size = 4 * 1024 * 1024  # 4MB chunks
 
-                with open(output_path, mode, buffering=8 * 1024 * 1024) as f:
-                    for chunk in r.iter_content(chunk_size=chunk_size):
-                        if chunk_count % 10 == 0 and storage.is_cancelled(job_id):
-                            print("✗ Download cancelled by user")
-                            return False
+                    with open(output_path, mode, buffering=8 * 1024 * 1024) as f:
+                        for chunk in r.iter_content(chunk_size=chunk_size):
+                            if chunk_count % 10 == 0 and storage.is_cancelled(job_id):
+                                print("✗ Download cancelled by user")
+                                return False
 
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            chunk_count += 1
+                            if chunk:
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                chunk_count += 1
 
-                            now = time.time()
+                                now = time.time()
 
-                            # Flush periodically
-                            if chunk_count % 25 == 0:  # Every 100MB
-                                f.flush()
+                                # Flush periodically
+                                if chunk_count % 25 == 0:  # Every 100MB
+                                    f.flush()
 
-                                # Commit volume every 5 minutes
-                                if now - last_commit > 300:
-                                    storage.commit()
-                                    print(f"  Volume committed at {downloaded / (1024*1024):.1f} MB")
-                                    last_commit = now
+                                    # Commit volume every 5 minutes
+                                    if now - last_commit > 300:
+                                        storage.commit()
+                                        print(f"  Volume committed at {downloaded / (1024*1024):.1f} MB")
+                                        last_commit = now
 
-                            # Update state every 2 seconds
-                            if now - last_state_update > 2.0:
-                                if total_size:
-                                    download_pct = min(99, int((downloaded / total_size) * 100))
-                                    mb_downloaded = downloaded / (1024*1024)
-                                    mb_total = total_size / (1024*1024)
+                                # Update state every 2 seconds
+                                if now - last_state_update > 2.0:
+                                    if total_size:
+                                        download_pct = min(99, int((downloaded / total_size) * 100))
+                                        mb_downloaded = downloaded / (1024*1024)
+                                        mb_total = total_size / (1024*1024)
 
-                                    print(f"Downloaded: {download_pct}% ({mb_downloaded:.1f} / {mb_total:.1f} MB)")
+                                        print(f"Downloaded: {download_pct}% ({mb_downloaded:.1f} / {mb_total:.1f} MB)")
 
-                                    state = storage.get_state(job_id)
-                                    if state:
-                                        state.progress = download_pct
-                                        state.status = RsVideoTranscodeStatus.DOWNLOADING
-                                        storage.set_state(job_id, state)
-                                else:
-                                    mb_downloaded = downloaded / (1024*1024)
-                                    print(f"Downloaded: {mb_downloaded:.1f} MB")
+                                        state = storage.get_state(job_id)
+                                        if state:
+                                            state.progress = download_pct
+                                            state.status = RsVideoTranscodeStatus.DOWNLOADING
+                                            storage.set_state(job_id, state)
+                                    else:
+                                        mb_downloaded = downloaded / (1024*1024)
+                                        print(f"Downloaded: {mb_downloaded:.1f} MB")
 
-                                last_state_update = now
+                                    last_state_update = now
 
-                            if now - last_update > 5.0:
-                                last_update = now
+                                if now - last_update > 5.0:
+                                    last_update = now
 
-                    # Final flush INSIDE the with block
-                    f.flush()
-                    print(f"✓ File written and flushed")
+                        # Final flush INSIDE the with block
+                        f.flush()
+                        print(f"✓ File written and flushed")
 
                 # File is now safely closed by the with block
 
