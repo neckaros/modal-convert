@@ -132,10 +132,24 @@ def test_subtitles_per_container():
         StreamInfo(index=4, codec_name="hdmv_pgs_subtitle"),
     ])
     mkv = build_stream_args("out.mkv", media)
-    assert "0:s?" in mkv and value_after(mkv, "-c:s") == "copy"
+    assert "0:3" in mkv and value_after(mkv, "-c:s:0") == "copy"
+    assert "0:4" in mkv and value_after(mkv, "-c:s:1") == "copy"
     mp4 = build_stream_args("out.mp4", media)
     # Only text subtitles go to MP4, as mov_text; bitmap ones are left out
     assert "0:3" in mp4 and "0:4" not in mp4
     assert value_after(mp4, "-c:s") == "mov_text"
     assert value_after(mp4, "-movflags") == "+faststart"
     assert mp4[-3:] == ["-progress", "pipe:1", "out.mp4"]
+
+
+def test_mkv_converts_subtitles_its_muxer_cannot_hold():
+    media = MediaStreams(subtitles=[
+        StreamInfo(index=2, codec_name="mov_text"),
+        StreamInfo(index=3, codec_name="ssa"),
+        StreamInfo(index=4, codec_name="xsub"),
+    ])
+    mkv = build_stream_args("out.mkv", media)
+    # mov_text -> SubRip, SSA -> ASS, an unknown bitmap codec left out
+    assert "0:2" in mkv and value_after(mkv, "-c:s:0") == "srt"
+    assert "0:3" in mkv and value_after(mkv, "-c:s:1") == "ass"
+    assert "0:4" not in mkv

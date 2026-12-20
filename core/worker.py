@@ -392,8 +392,14 @@ AUDIO_COPY_CODECS: Dict[str, Set[str]] = {
     ".mov": {"aac", "mp3", "ac3", "eac3", "alac"},
     ".mkv": _MP4_AUDIO | {"vorbis", "dts", "truehd", "mp2", "pcm_s16le", "pcm_s24le"},
 }
-# Subtitles: Matroska keeps them all (copied); MP4/MOV only take text ones (as mov_text)
+# Subtitles: MP4/MOV only take text ones (as mov_text). Matroska copies the codecs
+# its muxer holds (ffmpeg n8.0 libavformat/matroska.c), converts other text ones
+# (mov_text, ...) to SubRip (SSA to ASS) and leaves out other bitmap ones.
 TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+MKV_SUBTITLE_CODECS = {
+    "subrip", "text", "ass", "webvtt", "dvd_subtitle", "dvb_subtitle",
+    "hdmv_pgs_subtitle", "hdmv_text_subtitle", "arib_caption",
+}
 MOV_FAMILY = {".mp4", ".m4v", ".mov"}
 
 # NVENC quality settings: slowest preset, two full-resolution passes, lookahead
@@ -448,7 +454,19 @@ def build_stream_args(dst: str, media: Optional[MediaStreams], no_audio: bool = 
 
     if media is not None and media.subtitles:
         if ext == ".mkv":
-            args += ["-map", "0:s?", "-map", "0:t?", "-c:s", "copy"]
+            kept = [
+                s for s in media.subtitles
+                if s.codec_name in MKV_SUBTITLE_CODECS or s.codec_name in TEXT_SUBTITLE_CODECS
+            ]
+            for i, sub in enumerate(kept):
+                args += ["-map", f"0:{sub.index}"]
+                if sub.codec_name in MKV_SUBTITLE_CODECS:
+                    args += [f"-c:s:{i}", "copy"]
+                elif sub.codec_name == "ssa":
+                    args += [f"-c:s:{i}", "ass"]
+                else:
+                    args += [f"-c:s:{i}", "srt"]
+            args += ["-map", "0:t?", "-c:t", "copy"]
         elif ext in MOV_FAMILY:
             text_subs = [s for s in media.subtitles if s.codec_name in TEXT_SUBTITLE_CODECS]
             for sub in text_subs:
