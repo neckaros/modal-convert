@@ -27,6 +27,9 @@ class EncoderCapabilities:
     # NVENC encoders whose hardware accepts -temporal-aq 1 (probed, not every
     # GPU/encoder pair has it: when it does not, ffmpeg refuses to start)
     temporal_aq_encoders: Set[str] = field(default_factory=set)
+    # NVENC encoders whose hardware encodes 10-bit (probed: Maxwell GPUs encode
+    # HEVC in 8-bit only, and ffmpeg refuses a 10-bit encode there)
+    ten_bit_encoders: Set[str] = field(default_factory=set)
     
     def supports_codec(self, codec: RsVideoCodec) -> bool:
         """Check if hardware encoding is available for codec"""
@@ -107,6 +110,18 @@ def detect_encoder_capabilities() -> EncoderCapabilities:
         print("✓ av1_nvenc: Working")
     else:
         print("✗ av1_nvenc: Not available or failed")
+
+    # 10-bit is optional per GPU for HEVC: probe the exact settings used. An
+    # encoder without it encodes 8-bit on the GPU, as before.
+    for encoder_name, works in (
+        ("hevc_nvenc", caps.has_hevc_nvenc),
+        ("av1_nvenc", caps.has_av1_nvenc),
+    ):
+        if works and test_nvenc_encoder(encoder_name, NVENC_10BIT_ARGS[encoder_name]):
+            caps.ten_bit_encoders.add(encoder_name)
+            print(f"✓ {encoder_name}: 10-bit supported")
+        elif works:
+            print(f"✗ {encoder_name}: 10-bit not supported, 8-bit used")
 
     # Temporal AQ is optional per GPU and encoder: probe it on each working one
     for encoder_name, works in (
@@ -417,11 +432,15 @@ NVENC_QUALITY_ARGS = [
     "-rc-lookahead", "32",
     "-spatial-aq", "1",
 ]
-# Pixel format fed to each NVENC encoder: 10-bit for AV1/HEVC (better quality
-# per bit, fewer banding artifacts, even from 8-bit sources), 8-bit for H.264
-# (10-bit H.264 plays almost nowhere)
-NVENC_PIX_FMT = {"av1_nvenc": "p010le", "hevc_nvenc": "p010le", "h264_nvenc": "nv12"}
-NVENC_PROFILE = {"hevc_nvenc": "main10", "h264_nvenc": "high"}
+# Pixel format fed to NVENC: 10-bit for AV1/HEVC when the GPU encodes it
+# (better quality per bit, fewer banding artifacts, even from 8-bit sources),
+# else 8-bit; H.264 always 8-bit (10-bit H.264 plays almost nowhere)
+NVENC_10BIT_ARGS = {
+    "av1_nvenc": ["-pix_fmt", "p010le"],
+    "hevc_nvenc": ["-pix_fmt", "p010le", "-profile:v", "main10"],
+}
+NVENC_PROFILE_10BIT = {"hevc_nvenc": "main10"}
+NVENC_PROFILE_8BIT = {"hevc_nvenc": "main", "h264_nvenc": "high"}
 
 
 def can_copy_audio(audio: StreamInfo, ext: str) -> bool:
@@ -526,6 +545,7 @@ def build_ffmpeg_command(
         return build_nvenc_command(
             src, nvenc, crf or default_cq, stream_args,
             temporal_aq=nvenc in caps.temporal_aq_encoders,
+            ten_bit=nvenc in caps.ten_bit_encoders,
             gpu_decode=gpu_decode,
             mov_family=mov_family,
         )
@@ -548,6 +568,7 @@ def build_nvenc_command(
     temporal_aq: bool = False,
     gpu_decode: bool = True,
     mov_family: bool = True,
+    ten_bit: bool = False,
 ) -> list:
     """
     Build NVENC hardware encoding command.
@@ -556,7 +577,9 @@ def build_nvenc_command(
     (scale_cuda). Otherwise decode and convert on the CPU; NVENC uploads the
     frames itself. The CPU path is the retry for sources NVDEC can't decode.
     """
-    pix_fmt = NVENC_PIX_FMT[encoder]
+    ten_bit = ten_bit and encoder in NVENC_10BIT_ARGS
+    pix_fmt = "p010le" if ten_bit else "nv12"
+    profiles = NVENC_PROFILE_10BIT if ten_bit else NVENC_PROFILE_8BIT
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y"]
     if gpu_decode:
         cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
@@ -567,8 +590,8 @@ def build_nvenc_command(
     if temporal_aq:
         cmd += ["-temporal-aq", "1"]
     cmd += ["-cq", str(cq), "-b:v", "0"]
-    if encoder in NVENC_PROFILE:
-        cmd += ["-profile:v", NVENC_PROFILE[encoder]]
+    if encoder in profiles:
+        cmd += ["-profile:v", profiles[encoder]]
     if encoder == "hevc_nvenc" and mov_family:
         # hvc1 tag: what Apple players need to play HEVC in MP4/MOV
         cmd += ["-tag:v", "hvc1"]

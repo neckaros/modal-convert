@@ -17,8 +17,11 @@ L4 = EncoderCapabilities(
     has_hevc_nvenc=True,
     has_h264_nvenc=True,
     temporal_aq_encoders={"hevc_nvenc", "h264_nvenc"},
+    ten_bit_encoders={"hevc_nvenc", "av1_nvenc"},
 )
 CPU_ONLY = EncoderCapabilities()
+# A Maxwell GPU (e.g. GTX 980): HEVC NVENC in 8-bit only, no AV1
+MAXWELL = EncoderCapabilities(has_gpu=True, has_hevc_nvenc=True, has_h264_nvenc=True)
 
 
 def job(codec, fmt=RsVideoFormat.MP4, crf=None, no_audio=False):
@@ -183,3 +186,11 @@ def test_unidentified_audio_skipped():
     ]})
     assert [a.index for a in media.audio] == [1]
     assert media.audio[0].sample_rate == 48000
+
+
+def test_hevc_nvenc_8bit_when_gpu_lacks_10bit():
+    cmd = build_ffmpeg_command(job(RsVideoCodec.H265), "in", "out.mp4", MAXWELL, MediaStreams())
+    assert value_after(cmd, "-c:v") == "hevc_nvenc"
+    assert value_after(cmd, "-vf") == "scale_cuda=format=nv12"
+    assert value_after(cmd, "-profile:v") == "main"
+    assert "-temporal-aq" not in cmd
