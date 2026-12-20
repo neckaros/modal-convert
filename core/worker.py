@@ -334,6 +334,7 @@ class StreamInfo:
     index: int
     codec_name: str
     channels: int = 0
+    sample_rate: int = 0
 
 
 @dataclass
@@ -350,7 +351,7 @@ def probe_streams(path: str) -> Optional[MediaStreams]:
             [
                 "ffprobe",
                 "-v", "error",
-                "-show_entries", "stream=index,codec_type,codec_name,channels",
+                "-show_entries", "stream=index,codec_type,codec_name,channels,sample_rate",
                 "-of", "json",
                 path,
             ],
@@ -375,9 +376,13 @@ def parse_streams(probe: dict) -> MediaStreams:
             index=int(stream.get("index", 0)),
             codec_name=stream.get("codec_name", "") or "",
             channels=int(stream.get("channels", 0) or 0),
+            sample_rate=int(stream.get("sample_rate", 0) or 0),
         )
         if stream.get("codec_type") == "audio":
-            media.audio.append(info)
+            # An audio stream ffprobe could not identify (an inactive or
+            # encrypted track) has no decoder: mapping it fails the whole job
+            if info.codec_name not in ("", "none"):
+                media.audio.append(info)
         elif stream.get("codec_type") == "subtitle":
             media.subtitles.append(info)
     return media
@@ -419,6 +424,16 @@ NVENC_PIX_FMT = {"av1_nvenc": "p010le", "hevc_nvenc": "p010le", "h264_nvenc": "n
 NVENC_PROFILE = {"hevc_nvenc": "main10", "h264_nvenc": "high"}
 
 
+def can_copy_audio(audio: StreamInfo, ext: str) -> bool:
+    """True when the output container holds this audio stream as it is"""
+    if audio.codec_name not in AUDIO_COPY_CODECS.get(ext, set()):
+        return False
+    # The MP4 muxer refuses MP3 below 16 kHz (not standard, ffmpeg movenc.c)
+    if audio.codec_name == "mp3" and ext in (".mp4", ".m4v") and 0 < audio.sample_rate < 16000:
+        return False
+    return True
+
+
 def aac_bitrate(channels: int) -> str:
     """AAC bitrate for a re-encoded stream: 192k up to stereo, 64k per channel above"""
     return f"{max(192, 64 * channels)}k"
@@ -440,10 +455,9 @@ def build_stream_args(dst: str, media: Optional[MediaStreams], no_audio: bool = 
         # Unknown streams: keep the first audio stream, re-encoded as before
         args += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
     else:
-        copyable = AUDIO_COPY_CODECS.get(ext, set())
         for i, audio in enumerate(media.audio):
             args += ["-map", f"0:{audio.index}"]
-            if audio.codec_name in copyable:
+            if can_copy_audio(audio, ext):
                 args += [f"-c:a:{i}", "copy"]
             else:
                 args += [
@@ -476,6 +490,10 @@ def build_stream_args(dst: str, media: Optional[MediaStreams], no_audio: bool = 
 
     if ext in MOV_FAMILY:
         args += ["-movflags", "+faststart"]
+    if ext == ".m4v":
+        # ffmpeg picks its iPod muxer for .m4v, which refuses HEVC, AV1 and most
+        # audio codecs: write a plain MP4 instead
+        args += ["-f", "mp4"]
 
     args += ["-progress", "pipe:1", dst]
     return args
@@ -655,11 +673,11 @@ def run_ffmpeg_with_progress(
     
     print("\n=== Reading FFmpeg Progress ===")
     sys.stdout.flush()
-    state = storage.get_state(job_id) or default_state(job_id)
-    state.status = RsVideoTranscodeStatus.PROCESSING
-    state.progress = 0.0
-    storage.set_state(job_id, state)
     try:
+        state = storage.get_state(job_id) or default_state(job_id)
+        state.status = RsVideoTranscodeStatus.PROCESSING
+        state.progress = 0.0
+        storage.set_state(job_id, state)
         while proc.poll() is None or not line_queue.empty():
             try:
                 stream_name, line = line_queue.get(timeout=0.1)
@@ -767,12 +785,15 @@ def run_ffmpeg_with_progress(
         return ret == 0
 
     except Exception as e:
-        if proc.poll() is None:
-            proc.kill()
         print(f"\n✗ Error: {e}")
         import traceback
         traceback.print_exc()
         return False
+    finally:
+        # Never leave ffmpeg running or unreaped: a retry writes the same output
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
 
 
 

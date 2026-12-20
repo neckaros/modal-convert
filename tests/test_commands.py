@@ -153,3 +153,33 @@ def test_mkv_converts_subtitles_its_muxer_cannot_hold():
     assert "0:2" in mkv and value_after(mkv, "-c:s:0") == "srt"
     assert "0:3" in mkv and value_after(mkv, "-c:s:1") == "ass"
     assert "0:4" not in mkv
+
+
+def test_m4v_written_as_plain_mp4():
+    media = MediaStreams(audio=[StreamInfo(index=1, codec_name="opus", channels=2)])
+    args = build_stream_args("out.m4v", media)
+    assert value_after(args, "-f") == "mp4"
+    assert value_after(args, "-c:a:0") == "copy"
+    assert "-f" not in build_stream_args("out.mp4", media)
+
+
+def test_low_rate_mp3_reencoded_for_mp4():
+    media = MediaStreams(audio=[
+        StreamInfo(index=1, codec_name="mp3", channels=1, sample_rate=11025),
+        StreamInfo(index=2, codec_name="mp3", channels=2, sample_rate=44100),
+    ])
+    mp4 = build_stream_args("out.mp4", media)
+    assert value_after(mp4, "-c:a:0") == "aac"
+    assert value_after(mp4, "-c:a:1") == "copy"
+    assert value_after(build_stream_args("out.mkv", media), "-c:a:0") == "copy"
+
+
+def test_unidentified_audio_skipped():
+    media = parse_streams({"streams": [
+        {"index": 0, "codec_type": "video", "codec_name": "h264"},
+        {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000"},
+        {"index": 2, "codec_type": "audio", "codec_name": "none"},
+        {"index": 3, "codec_type": "audio"},
+    ]})
+    assert [a.index for a in media.audio] == [1]
+    assert media.audio[0].sample_rate == 48000
