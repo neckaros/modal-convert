@@ -24,3 +24,8 @@ uv run uvicorn server:app --reload --host 0.0.0.0 --port 8000
     "source": {"url":"https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/1080/Big_Buck_Bunny_1080_10s_5MB.mp4"}
 }
 ```
+
+# Tests
+```sh
+uv run pytest
+```
