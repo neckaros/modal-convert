@@ -1,7 +1,10 @@
 """Tests of the ffmpeg command builders (no ffmpeg needed)"""
+import subprocess
+
 from rs_common_interfaces_py import RsVideoCodec, RsVideoFormat, VideoConvertJob
 from rs_common_interfaces_py.conversion import VideoConvertRequest
 
+from core import worker
 from core.worker import (
     EncoderCapabilities,
     MediaStreams,
@@ -9,6 +12,7 @@ from core.worker import (
     VideoInfo,
     build_ffmpeg_command,
     build_stream_args,
+    container_accepts,
     fits_level_51,
     parse_rate,
     parse_streams,
@@ -64,6 +68,31 @@ def test_parse_streams_keeps_the_first_real_video():
     assert parse_rate("0/0") is None
     assert parse_rate(None) is None
     assert parse_rate("25") == 25.0
+    assert parse_rate("inf") is None
+
+
+def test_parse_streams_takes_the_highest_frame_rate_and_the_rotation():
+    # A phone's variable frame rate: ffmpeg opens the encoder at r_frame_rate
+    video = parse_streams({"streams": [
+        {"index": 0, "codec_type": "video", "width": 3840, "height": 2160,
+         "r_frame_rate": "120/1", "avg_frame_rate": "80/3",
+         "side_data_list": [{"side_data_type": "Display Matrix"}]},
+    ]}).video
+    assert video == VideoInfo(width=3840, height=2160, fps=120.0, rotated=True)
+    assert not fits_level_51("hevc_nvenc", video)
+
+
+def test_parse_streams_survives_odd_fields():
+    media = parse_streams({"streams": [
+        {"index": 0, "codec_type": "video", "width": "N/A", "height": None, "avg_frame_rate": "inf"},
+        {"index": None, "codec_type": "audio", "codec_name": "aac", "channels": "N/A",
+         "sample_rate": "N/A"},
+        {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"},
+    ]})
+    assert media.video == VideoInfo()
+    assert media.audio == [StreamInfo(index=1, codec_name="aac")]
+    assert [s.index for s in media.subtitles] == [2]
+    assert parse_streams({"streams": None}) == MediaStreams()
 
 
 def test_level_51_when_the_video_fits():
@@ -73,18 +102,106 @@ def test_level_51_when_the_video_fits():
     for encoder in ("hevc_nvenc", "av1_nvenc"):
         assert fits(encoder, 1920, 1080, 120.0)
         assert fits(encoder, 3840, 2160, 60.0)
-        assert fits(encoder, 2160, 3840, None)
+        assert fits(encoder, 2160, 3840)
+        assert fits(encoder, 4096, 2160, 60.0)
         assert not fits(encoder, 3840, 2160, 120.0)
         assert not fits(encoder, 7680, 4320, 24.0)
+        # Few enough samples, but not in whole coding blocks: NVENC refuses 5.1
+        assert not fits(encoder, 4098, 2160)
+        assert not fits(encoder, 4160, 2142)
     # AV1 caps the height at 4352: a 5120x1440 (or the same video rotated) doesn't fit
     assert fits("hevc_nvenc", 5120, 1440)
     assert not fits("av1_nvenc", 5120, 1440)
     assert not fits("av1_nvenc", 1440, 5120)
     assert not fits("hevc_nvenc", 9000, 900)
-    # H.264, or an unknown picture: no level
+    # H.264, or an unknown picture or frame rate: no level
     assert not fits("h264_nvenc", 1920, 1080)
     assert not fits_level_51("hevc_nvenc", None)
     assert not fits("hevc_nvenc", 0, 0)
+    assert not fits("hevc_nvenc", 1920, 1080, None)
+
+
+def test_rotated_video_decoded_on_the_cpu():
+    # Frames kept on the GPU are not rotated, and the output would play sideways
+    media = MediaStreams(video=VideoInfo(width=1920, height=1080, fps=30.0, rotated=True))
+    cmd = build_ffmpeg_command(job(RsVideoCodec.H265), "in", "out.mp4", L4, media)
+    assert "-hwaccel" not in cmd
+    assert value_after(cmd, "-vf") == "format=p010le"
+    assert value_after(cmd, "-c:v") == "hevc_nvenc"
+
+
+def test_webm_audio_and_refused_containers():
+    media = MediaStreams(audio=[
+        StreamInfo(index=1, codec_name="opus", channels=2),
+        StreamInfo(index=2, codec_name="ac3", channels=6),
+    ])
+    args = build_stream_args("out.webm", media)
+    assert value_after(args, "-c:a:0") == "copy"
+    assert value_after(args, "-c:a:1") == "libopus"
+    assert value_after(args, "-b:a:1") == "384k"
+    assert value_after(args, "-ar:a:1") == "48000"
+    assert "aformat" in value_after(args, "-filter:a:1")
+    assert value_after(build_stream_args("out.webm", None), "-c:a") == "libopus"
+    assert container_accepts(".webm", None)
+    assert not container_accepts(".webm", RsVideoCodec.H265)
+    assert not container_accepts(".mov", RsVideoCodec.AV1)
+    assert container_accepts(".mov", RsVideoCodec.H265)
+    assert container_accepts(".mp4", RsVideoCodec.AV1)
+
+
+def detect_with(monkeypatch, answer):
+    """Capabilities found when each test encode answers `answer(encoder, options)`"""
+    def run(cmd, **_):
+        if cmd[0] == "nvidia-smi":
+            return subprocess.CompletedProcess(cmd, 0, stdout="GPU", stderr="")
+        encoder = value_after(cmd, "-c:v")
+        error = answer(encoder, cmd)
+        return subprocess.CompletedProcess(cmd, 1 if error else 0, stdout="", stderr=error or "")
+
+    monkeypatch.setattr(worker, "_cached_capabilities", None)
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    return worker.detect_encoder_capabilities()
+
+
+def test_probes_try_what_a_job_runs(monkeypatch):
+    tried = []
+
+    def everything_works(encoder, cmd):
+        tried.append(cmd)
+        assert value_after(cmd, "-multipass") == "fullres"
+        assert value_after(cmd, "-rc-lookahead") == "20"
+
+    caps = detect_with(monkeypatch, everything_works)
+    assert caps.complete and worker._cached_capabilities is caps
+    assert caps.b_frame_encoders == {"hevc_nvenc", "av1_nvenc"}
+    # The last encode of each has every option kept, together
+    last = [cmd for cmd in tried if value_after(cmd, "-c:v") == "hevc_nvenc"][-1]
+    for option, value in (("-profile:v", "main10"), ("-temporal-aq", "1"), ("-bf", "3"), ("-refs", "3")):
+        assert value_after(last, option) == value
+
+
+def test_probes_leave_out_what_the_gpu_refuses(monkeypatch):
+    def pascal(encoder, cmd):
+        if encoder == "av1_nvenc" or "-temporal-aq" in cmd or "-b_ref_mode" in cmd:
+            return "Provided device doesn't support required NVENC features"
+
+    caps = detect_with(monkeypatch, pascal)
+    assert caps.complete
+    assert caps.has_hevc_nvenc and caps.has_h264_nvenc and not caps.has_av1_nvenc
+    assert caps.ten_bit_encoders == {"hevc_nvenc"}
+    assert not caps.temporal_aq_encoders and not caps.b_frame_encoders
+
+
+def test_inconclusive_probes_are_not_kept(monkeypatch):
+    caps = detect_with(monkeypatch, lambda *_: "OpenEncodeSessionEx failed: out of memory (10)")
+    assert not caps.complete
+    assert worker._cached_capabilities is None
+
+    def times_out(encoder, cmd):
+        raise subprocess.TimeoutExpired(cmd, 10)
+
+    assert not detect_with(monkeypatch, times_out).complete
+    assert worker._cached_capabilities is None
 
 
 def test_av1_nvenc_quality_and_10bit_on_gpu():
@@ -104,6 +221,7 @@ def test_av1_nvenc_quality_and_10bit_on_gpu():
     assert value_after(cmd, "-level") == "5.1"
     assert value_after(cmd, "-bf") == "3"
     assert value_after(cmd, "-b_ref_mode") == "middle"
+    assert value_after(cmd, "-g") == "250"
     # temporal AQ only where the GPU probe found it
     assert "-temporal-aq" not in cmd
     # No level for an unknown picture
@@ -117,6 +235,8 @@ def test_hevc_nvenc_main10_temporal_aq_hvc1():
     assert value_after(cmd, "-profile:v") == "main10"
     assert value_after(cmd, "-tag:v") == "hvc1"
     assert value_after(cmd, "-cq") == "28"
+    assert value_after(cmd, "-refs") == "3"
+    assert value_after(cmd, "-g") == "250"
 
 
 def test_h264_nvenc_stays_8bit_high():
@@ -245,5 +365,6 @@ def test_hevc_nvenc_8bit_when_gpu_lacks_10bit():
     assert value_after(cmd, "-vf") == "scale_cuda=format=nv12"
     assert value_after(cmd, "-profile:v") == "main"
     assert "-temporal-aq" not in cmd
-    # No B-frames as references where the probe didn't find them
+    # No B-frames where the probe didn't find them (left out, the preset adds its own)
+    assert value_after(cmd, "-bf") == "0"
     assert "-b_ref_mode" not in cmd

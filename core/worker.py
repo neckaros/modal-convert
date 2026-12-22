@@ -6,6 +6,7 @@ import tempfile
 import time
 import shlex
 import json
+import math
 from collections import deque
 from typing import Optional, Dict, List, Set
 from dataclasses import dataclass, field
@@ -33,6 +34,9 @@ class EncoderCapabilities:
     # NVENC encoders whose hardware uses B-frames as references (probed: Turing
     # and later for HEVC; ffmpeg refuses the encode where it can't)
     b_frame_encoders: Set[str] = field(default_factory=set)
+    # False when a probe couldn't tell (timed out, no NVENC session left): what
+    # is missing may work, so these are never kept
+    complete: bool = True
 
     def supports_codec(self, codec: RsVideoCodec) -> bool:
         """Check if hardware encoding is available for codec"""
@@ -85,72 +89,29 @@ def detect_encoder_capabilities() -> EncoderCapabilities:
             print("✗ No GPU detected via nvidia-smi")
             _cached_capabilities = caps
             return caps
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        print("✗ nvidia-smi not found or timed out")
+    except FileNotFoundError:
+        print("✗ nvidia-smi not found")
         _cached_capabilities = caps
         return caps
+    except subprocess.TimeoutExpired:
+        print("⚠ nvidia-smi timed out: capabilities not kept")
+        caps.complete = False
+        return caps
     
-    # Test each NVENC encoder with actual encoding
+    # Test each NVENC encoder with the options a job gives it, each optional one
+    # added to those that worked: what is kept is a set that encodes together
     print("\nTesting NVENC encoders...")
-    
-    # Test H.264 NVENC
-    if test_nvenc_encoder("h264_nvenc"):
-        caps.has_h264_nvenc = True
-        print("✓ h264_nvenc: Working")
-    else:
-        print("✗ h264_nvenc: Not available or failed")
-    
-    # Test HEVC NVENC
-    if test_nvenc_encoder("hevc_nvenc"):
-        caps.has_hevc_nvenc = True
-        print("✓ hevc_nvenc: Working")
-    else:
-        print("✗ hevc_nvenc: Not available or failed")
-    
-    # Test AV1 NVENC
-    if test_nvenc_encoder("av1_nvenc"):
-        caps.has_av1_nvenc = True
-        print("✓ av1_nvenc: Working")
-    else:
-        print("✗ av1_nvenc: Not available or failed")
+    try:
+        for encoder_name in ("h264_nvenc", "hevc_nvenc", "av1_nvenc"):
+            probe_nvenc_encoder(encoder_name, caps)
+    except ProbeInconclusive as e:
+        # Used for this job only: the next detection looks again
+        print(f"⚠ {e}: capabilities not kept")
+        caps.complete = False
 
-    # 10-bit is optional per GPU for HEVC: probe the exact settings used. An
-    # encoder without it encodes 8-bit on the GPU, as before.
-    for encoder_name, works in (
-        ("hevc_nvenc", caps.has_hevc_nvenc),
-        ("av1_nvenc", caps.has_av1_nvenc),
-    ):
-        if works and test_nvenc_encoder(encoder_name, NVENC_10BIT_ARGS[encoder_name]):
-            caps.ten_bit_encoders.add(encoder_name)
-            print(f"✓ {encoder_name}: 10-bit supported")
-        elif works:
-            print(f"✗ {encoder_name}: 10-bit not supported, 8-bit used")
+    if caps.complete:
+        _cached_capabilities = caps
 
-    # Temporal AQ is optional per GPU and encoder: probe it on each working one
-    for encoder_name, works in (
-        ("h264_nvenc", caps.has_h264_nvenc),
-        ("hevc_nvenc", caps.has_hevc_nvenc),
-        ("av1_nvenc", caps.has_av1_nvenc),
-    ):
-        if works and test_nvenc_encoder(encoder_name, ["-rc-lookahead", "8", "-temporal-aq", "1"]):
-            caps.temporal_aq_encoders.add(encoder_name)
-            print(f"✓ {encoder_name}: temporal AQ supported")
-        elif works:
-            print(f"✗ {encoder_name}: temporal AQ not supported")
-
-    # B-frames as references, as the redseat server encodes HEVC and AV1
-    for encoder_name, works in (
-        ("hevc_nvenc", caps.has_hevc_nvenc),
-        ("av1_nvenc", caps.has_av1_nvenc),
-    ):
-        if works and test_nvenc_encoder(encoder_name, NVENC_B_FRAME_ARGS):
-            caps.b_frame_encoders.add(encoder_name)
-            print(f"✓ {encoder_name}: B-frames as references supported")
-        elif works:
-            print(f"✗ {encoder_name}: B-frames as references not supported")
-
-    _cached_capabilities = caps
-    
     # Print summary
     print("\n=== Encoder Capabilities Summary ===")
     if caps.has_gpu:
@@ -172,53 +133,85 @@ def detect_encoder_capabilities() -> EncoderCapabilities:
     return caps
 
 
+class ProbeInconclusive(Exception):
+    """A test encode that says nothing about the GPU (timed out, no session left)"""
+
+
+def probe_nvenc_encoder(encoder_name: str, caps: EncoderCapabilities):
+    """Find what an NVENC encoder can do on this GPU, into `caps`"""
+    options = [*NVENC_QUALITY_ARGS, *NVENC_ENCODER_ARGS[encoder_name]]
+    no_b_frames = NVENC_NO_B_FRAME_ARGS if encoder_name in NVENC_B_FRAME_ENCODERS else []
+
+    if not test_nvenc_encoder(encoder_name, options + no_b_frames):
+        print(f"✗ {encoder_name}: Not available or failed")
+        return
+    setattr(caps, f"has_{encoder_name}", True)
+    print(f"✓ {encoder_name}: Working")
+
+    # 10-bit is optional per GPU for HEVC; without it, 8-bit on the GPU
+    ten_bit = NVENC_10BIT_ARGS.get(encoder_name)
+    if ten_bit:
+        if test_nvenc_encoder(encoder_name, options + no_b_frames + ten_bit):
+            options += ten_bit
+            caps.ten_bit_encoders.add(encoder_name)
+            print(f"✓ {encoder_name}: 10-bit supported")
+        else:
+            print(f"✗ {encoder_name}: 10-bit not supported, 8-bit used")
+
+    if test_nvenc_encoder(encoder_name, options + no_b_frames + NVENC_TEMPORAL_AQ_ARGS):
+        options += NVENC_TEMPORAL_AQ_ARGS
+        caps.temporal_aq_encoders.add(encoder_name)
+        print(f"✓ {encoder_name}: temporal AQ supported")
+    else:
+        print(f"✗ {encoder_name}: temporal AQ not supported")
+
+    if encoder_name in NVENC_B_FRAME_ENCODERS:
+        if test_nvenc_encoder(encoder_name, options + NVENC_B_FRAME_ARGS):
+            caps.b_frame_encoders.add(encoder_name)
+            print(f"✓ {encoder_name}: B-frames as references supported")
+        else:
+            print(f"✗ {encoder_name}: B-frames as references not supported")
+
+
 def test_nvenc_encoder(encoder_name: str, extra_args: Optional[List[str]] = None) -> bool:
     """
-    Test if an NVENC encoder actually works by encoding a null frame.
-    `extra_args` are encoder options to test along (e.g. temporal AQ).
-    Returns True if encoding succeeds, False otherwise.
+    Test if an NVENC encoder actually works by encoding one frame with
+    `extra_args`, its options. Raises ProbeInconclusive when it can't tell.
     """
+    cmd = [
+        "ffmpeg",
+        "-v", "error",  # Only show errors
+        "-init_hw_device", "cuda=cuda:0",  # Initialize CUDA device
+        "-f", "lavfi",
+        "-i", "testsrc2=size=256x256:rate=1",  # Simple test pattern
+        "-t", "0.1",  # Very short duration
+        "-c:v", encoder_name,  # The encoder to test
+        *(extra_args or []),
+        "-f", "null",  # Don't write output
+        "-"  # Output to null
+    ]
     try:
-        # Use the command pattern provided by user
-        cmd = [
-            "ffmpeg",
-            "-v", "error",  # Only show errors
-            "-init_hw_device", "cuda=cuda:0",  # Initialize CUDA device
-            "-f", "lavfi",
-            "-i", "testsrc2=size=256x256:rate=1",  # Simple test pattern
-            "-t", "0.1",  # Very short duration
-            "-c:v", encoder_name,  # The encoder to test
-            *(extra_args or []),
-            "-f", "null",  # Don't write output
-            "-"  # Output to null
-        ]
-        
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=10
-        )
-        
-        # Success if return code is 0 and no error output
-        if result.returncode == 0:
-            return True
-        else:
-            # Log the error for debugging
-            if result.stderr:
-                print(f"  Error testing {encoder_name}: {result.stderr.strip()[:100]}")
-            return False
-    
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
-        print(f"  Timeout testing {encoder_name}")
-        return False
+        raise ProbeInconclusive(f"{encoder_name} test encode timed out")
     except FileNotFoundError:
         print(f"  FFmpeg not found when testing {encoder_name}")
         return False
     except Exception as e:
         print(f"  Unexpected error testing {encoder_name}: {e}")
         return False
-    
+
+    if result.returncode == 0:
+        return True
+    error = (result.stderr or "").strip()
+    # NVENC's answer when every encode session is taken
+    if "out of memory" in error.lower():
+        raise ProbeInconclusive(f"{encoder_name} test encode found no free session")
+    if error:
+        print(f"  Error testing {encoder_name}: {error[:100]}")
+    return False
+
+
 def transcode_video(
     job_id: str,
     job: VideoConvertJob,
@@ -262,7 +255,7 @@ def transcode_video(
     # Probe the streams (audio codecs decide copy vs re-encode)
     media = probe_streams(src)
     if media is None:
-        print("Warning: stream probe failed, audio will be re-encoded to AAC")
+        print("Warning: stream probe failed, audio will be re-encoded")
     else:
         print(f"Audio streams: {[(a.codec_name, a.channels) for a in media.audio] or 'none'}")
         print(f"Subtitle streams: {[s.codec_name for s in media.subtitles] or 'none'}")
@@ -371,8 +364,11 @@ class VideoInfo:
     """The video stream kept (the first real one, not cover art)"""
     width: int = 0
     height: int = 0
-    # Frames per second, None when unknown
+    # Frames per second, None when unknown: the higher of ffprobe's two, as ffmpeg
+    # opens the encoder at a variable frame rate's highest
     fps: Optional[float] = None
+    # Turned or mirrored by its metadata (a phone's portrait video)
+    rotated: bool = False
 
 
 @dataclass
@@ -391,8 +387,9 @@ def probe_streams(path: str) -> Optional[MediaStreams]:
                 "ffprobe",
                 "-v", "error",
                 "-show_entries",
-                "stream=index,codec_type,codec_name,channels,sample_rate,width,height,avg_frame_rate"
-                ":stream_disposition=attached_pic",
+                "stream=index,codec_type,codec_name,channels,sample_rate,width,height"
+                ",r_frame_rate,avg_frame_rate"
+                ":stream_disposition=attached_pic:stream_side_data=side_data_type",
                 "-of", "json",
                 path,
             ],
@@ -409,15 +406,34 @@ def probe_streams(path: str) -> Optional[MediaStreams]:
         return None
 
 
+def parse_int(value) -> int:
+    """An integer field of ffprobe's JSON, 0 when missing or not a number ("N/A")"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_rate(rate) -> Optional[float]:
+    """ffprobe's "30000/1001" as frames per second, None when unknown ("0/0")"""
+    try:
+        num, _, den = str(rate or "").partition("/")
+        value = float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
 def parse_streams(probe: dict) -> MediaStreams:
     """Turn ffprobe's JSON (-show_entries stream=...) into MediaStreams"""
     media = MediaStreams()
-    for stream in probe.get("streams", []):
+    for position, stream in enumerate(probe.get("streams") or []):
+        index = stream.get("index")
         info = StreamInfo(
-            index=int(stream.get("index", 0)),
+            index=index if isinstance(index, int) else position,
             codec_name=stream.get("codec_name", "") or "",
-            channels=int(stream.get("channels", 0) or 0),
-            sample_rate=int(stream.get("sample_rate", 0) or 0),
+            channels=parse_int(stream.get("channels")),
+            sample_rate=parse_int(stream.get("sample_rate")),
         )
         if stream.get("codec_type") == "audio":
             # An audio stream ffprobe could not identify (an inactive or
@@ -431,22 +447,17 @@ def parse_streams(probe: dict) -> MediaStreams:
             and media.video is None
             and not (stream.get("disposition") or {}).get("attached_pic")
         ):
+            rates = [parse_rate(stream.get(rate)) for rate in ("r_frame_rate", "avg_frame_rate")]
             media.video = VideoInfo(
-                width=int(stream.get("width", 0) or 0),
-                height=int(stream.get("height", 0) or 0),
-                fps=parse_rate(stream.get("avg_frame_rate")),
+                width=parse_int(stream.get("width")),
+                height=parse_int(stream.get("height")),
+                fps=max((rate for rate in rates if rate), default=None),
+                rotated=any(
+                    side.get("side_data_type") == "Display Matrix"
+                    for side in stream.get("side_data_list") or []
+                ),
             )
     return media
-
-
-def parse_rate(rate) -> Optional[float]:
-    """ffprobe's "30000/1001" as frames per second, None when unknown ("0/0")"""
-    try:
-        num, _, den = str(rate or "").partition("/")
-        value = float(num) / float(den or 1)
-    except (ValueError, ZeroDivisionError):
-        return None
-    return value if value > 0 else None
 
 
 # Luma samples of a picture, and per second, at level 5.1 (the same in HEVC and AV1)
@@ -460,17 +471,17 @@ LEVEL_51_SIDE = {"hevc_nvenc": 8444, "av1_nvenc": 4352}
 
 def fits_level_51(encoder: str, video: Optional[VideoInfo]) -> bool:
     """
-    Whether the video fits level 5.1 for `encoder` (up to 4K at 60 fps); an
-    unknown frame rate is taken as 30. False for an unknown picture, or H.264.
+    Whether the video fits level 5.1 for `encoder` (up to 4K at 60 fps). NVENC
+    counts whole coding blocks and refuses a level too low: sides are rounded up
+    to 64, the largest block. False for an unknown size or frame rate, or H.264.
     """
     side = LEVEL_51_SIDE.get(encoder)
-    if side is None or video is None or video.width <= 0 or video.height <= 0:
+    if side is None or video is None or video.width <= 0 or video.height <= 0 or not video.fps:
         return False
-    picture = video.width * video.height
-    fps = video.fps or 30.0
+    width, height = (-(-size // 64) * 64 for size in (video.width, video.height))
     return (
-        picture <= LEVEL_51_PICTURE
-        and picture * fps <= LEVEL_51_RATE
+        width * height <= LEVEL_51_PICTURE
+        and width * height * video.fps <= LEVEL_51_RATE
         and max(video.width, video.height) <= side
     )
 
@@ -483,6 +494,7 @@ AUDIO_COPY_CODECS: Dict[str, Set[str]] = {
     ".m4v": _MP4_AUDIO,
     ".mov": {"aac", "mp3", "ac3", "eac3", "alac"},
     ".mkv": _MP4_AUDIO | {"vorbis", "dts", "truehd", "mp2", "pcm_s16le", "pcm_s24le"},
+    ".webm": {"opus", "vorbis"},
 }
 # Subtitles: MP4/MOV only take text ones (as mov_text). Matroska copies the codecs
 # its muxer holds (ffmpeg n8.0 libavformat/matroska.c), converts other text ones
@@ -496,7 +508,8 @@ MOV_FAMILY = {".mp4", ".m4v", ".mov"}
 
 # NVENC quality settings: slowest preset, two full-resolution passes, lookahead
 # and adaptive quantization. -rc vbr + -cq N + -b:v 0 is constant-quality mode.
-# The redseat server's settings, so a cq it finds locally means the same here.
+# For HEVC and AV1, the redseat server's settings, so a cq it finds locally means
+# the same here.
 NVENC_QUALITY_ARGS = [
     "-preset", "p7",
     "-tune", "hq",
@@ -506,7 +519,16 @@ NVENC_QUALITY_ARGS = [
     "-spatial-aq", "1",
     "-aq-strength", "15",
 ]
+NVENC_ENCODER_ARGS = {
+    "h264_nvenc": [],
+    "hevc_nvenc": ["-refs", "3", "-g", "250"],
+    "av1_nvenc": ["-g", "250"],
+}
+NVENC_TEMPORAL_AQ_ARGS = ["-temporal-aq", "1"]
+# B-frames as references, or none: left out, the preset adds its own
+NVENC_B_FRAME_ENCODERS = {"hevc_nvenc", "av1_nvenc"}
 NVENC_B_FRAME_ARGS = ["-bf", "3", "-b_ref_mode", "middle"]
+NVENC_NO_B_FRAME_ARGS = ["-bf", "0"]
 # Pixel format fed to NVENC: 10-bit for AV1/HEVC when the GPU encodes it
 # (better quality per bit, fewer banding artifacts, even from 8-bit sources),
 # else 8-bit; H.264 always 8-bit (10-bit H.264 plays almost nowhere)
@@ -528,15 +550,38 @@ def can_copy_audio(audio: StreamInfo, ext: str) -> bool:
     return True
 
 
-def aac_bitrate(channels: int) -> str:
-    """AAC bitrate for a re-encoded stream: 192k up to stereo, 64k per channel above"""
+def container_accepts(ext: str, codec: Optional[RsVideoCodec]) -> bool:
+    """False for a video codec the container's muxer refuses (no codec is AV1)"""
+    av1 = codec not in (RsVideoCodec.H264, RsVideoCodec.H265)
+    if ext == ".mov":
+        return not av1
+    if ext == ".webm":
+        return av1
+    return True
+
+
+def audio_encode_args(ext: str, stream: str = "", channels: int = 0) -> list:
+    """Re-encode an audio stream (`stream`: ":0", all when empty): AAC, Opus in WebM"""
+    args = [
+        f"-c:a{stream}", "libopus" if ext == ".webm" else "aac",
+        f"-b:a{stream}", audio_bitrate(channels),
+        f"-ar{stream and ':a' + stream}", "48000",
+    ]
+    if ext == ".webm":
+        # libopus refuses other layouts, as the 5.1(side) of AC3 and DTS
+        args += [f"-filter:a{stream}", "aformat=channel_layouts=7.1|5.1|stereo|mono"]
+    return args
+
+
+def audio_bitrate(channels: int) -> str:
+    """Bitrate for a re-encoded stream: 192k up to stereo, 64k per channel above"""
     return f"{max(192, 64 * channels)}k"
 
 
 def build_stream_args(dst: str, media: Optional[MediaStreams], no_audio: bool = False) -> list:
     """
     Output arguments shared by every encoder: stream mapping, audio (copied when
-    the container can hold it, else AAC), subtitles, container flags, progress
+    the container can hold it, else re-encoded), subtitles, container flags, progress
     and destination. Only the first real video stream (not cover art) is kept;
     data streams are never mapped so they cannot make the muxer fail.
     """
@@ -547,18 +592,14 @@ def build_stream_args(dst: str, media: Optional[MediaStreams], no_audio: bool = 
         args += ["-an"]
     elif media is None:
         # Unknown streams: keep the first audio stream, re-encoded as before
-        args += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+        args += ["-map", "0:a:0?", *audio_encode_args(ext)]
     else:
         for i, audio in enumerate(media.audio):
             args += ["-map", f"0:{audio.index}"]
             if can_copy_audio(audio, ext):
                 args += [f"-c:a:{i}", "copy"]
             else:
-                args += [
-                    f"-c:a:{i}", "aac",
-                    f"-b:a:{i}", aac_bitrate(audio.channels),
-                    f"-ar:a:{i}", "48000",
-                ]
+                args += audio_encode_args(ext, f":{i}", audio.channels)
 
     if media is not None and media.subtitles:
         if ext == ".mkv":
@@ -617,6 +658,10 @@ def build_ffmpeg_command(
     elif codec == RsVideoCodec.H264 and caps.has_h264_nvenc:
         nvenc, default_cq = "h264_nvenc", 23
     if nvenc:
+        # Frames kept on the GPU are never rotated and the output loses the
+        # rotation: decoded on the CPU, ffmpeg applies it
+        if media and media.video and media.video.rotated:
+            gpu_decode = False
         return build_nvenc_command(
             src, nvenc, crf or default_cq, stream_args,
             temporal_aq=nvenc in caps.temporal_aq_encoders,
@@ -671,15 +716,16 @@ def build_nvenc_command(
     else:
         video_filter = f"format={pix_fmt}"
     cmd += ["-i", src, "-vf", video_filter, "-c:v", encoder, *NVENC_QUALITY_ARGS]
+    cmd += NVENC_ENCODER_ARGS[encoder]
     if temporal_aq:
-        cmd += ["-temporal-aq", "1"]
+        cmd += NVENC_TEMPORAL_AQ_ARGS
     cmd += ["-cq", str(cq), "-b:v", "0"]
     if encoder in profiles:
         cmd += ["-profile:v", profiles[encoder]]
     if level_51:
         cmd += ["-level", "5.1"]
-    if b_frames:
-        cmd += NVENC_B_FRAME_ARGS
+    if encoder in NVENC_B_FRAME_ENCODERS:
+        cmd += NVENC_B_FRAME_ARGS if b_frames else NVENC_NO_B_FRAME_ARGS
     if encoder == "hevc_nvenc" and mov_family:
         # hvc1 tag: what Apple players need to play HEVC in MP4/MOV
         cmd += ["-tag:v", "hvc1"]

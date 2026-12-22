@@ -81,6 +81,9 @@ def transcode_worker(job_id: str, job):
 def get_hardware_capabilities() -> dict:
     """Detect hardware encoder capabilities on GPU instance"""
     caps = detect_encoder_capabilities()
+    if not caps.complete:
+        # The API keeps this answer for good: fail, so the next request looks again
+        raise RuntimeError("NVENC test encodes were inconclusive")
     
     return {
         "has_gpu": caps.has_gpu,
