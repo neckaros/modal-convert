@@ -316,10 +316,16 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
                     createdAt=time_in_ms(),
                     deletedAt=None
                 )
+                if status_func is not None:
+                    data = await status_func(job_id, data)
                 payload = data.model_dump_json(by_alias=True)
                 yield f"data: {payload}\n\n"
                 
-                if data.status in (RsVideoTranscodeStatus.COMPLETED, RsVideoTranscodeStatus.FAILED):
+                if data.status in (
+                    RsVideoTranscodeStatus.COMPLETED,
+                    RsVideoTranscodeStatus.FAILED,
+                    RsVideoTranscodeStatus.CANCELED,
+                ):
                     if sent_done:
                         break
                     sent_done = True
