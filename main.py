@@ -11,7 +11,7 @@ from rs_common_interfaces_py import RsVideoTranscodeJobStatus, RsVideoTranscodeS
 # Modal resources
 image = (
     modal.Image.from_registry(
-        "jrottenberg/ffmpeg:8.0-nvidia",
+        "jrottenberg/ffmpeg:9.1-nvidia",
         add_python="3.12"
     )
     .dockerfile_commands("ENTRYPOINT []")
