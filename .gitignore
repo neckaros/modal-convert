@@ -9,3 +9,6 @@ wheels/
 # Virtual environments
 .venv
 local_data/
+
+# Local encode tests
+.scratch/

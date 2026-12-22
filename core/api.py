@@ -12,6 +12,7 @@ import json
 from pydantic import BaseModel, ConfigDict, Field
 from rs_common_interfaces_py import RsAudio, RsVideoCodec, RsVideoFormat, VideoConvertJob, RsVideoTranscodeJobStatus, RsVideoTranscodeStatus
 from .storage import StorageBackend, default_state
+from .worker import container_accepts
 from pydantic.alias_generators import to_camel
 
 class RsVideoCapabilities(BaseModel):
@@ -44,6 +45,11 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
     async def submit(job: VideoConvertJob):
         if not job.source or not job.source.url:
             raise HTTPException(status_code=400, detail="Missing 'url'")
+        if not container_accepts(job.request.format.to_extension(), job.request.codec):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{job.request.format.name} can't hold {(job.request.codec or RsVideoCodec.AV1).name}",
+            )
         
         job_id = job.request.id
         state = RsVideoTranscodeJobStatus(
@@ -418,6 +424,9 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
             # Local: detect on current machine
             from .worker import detect_encoder_capabilities
             caps = detect_encoder_capabilities()
+            if not caps.complete:
+                # Not kept: the next request looks again
+                return caps
             
             # Store in both caches
             caps_dict = {
