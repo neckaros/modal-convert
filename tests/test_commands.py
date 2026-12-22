@@ -6,8 +6,11 @@ from core.worker import (
     EncoderCapabilities,
     MediaStreams,
     StreamInfo,
+    VideoInfo,
     build_ffmpeg_command,
     build_stream_args,
+    fits_level_51,
+    parse_rate,
     parse_streams,
 )
 
@@ -18,7 +21,9 @@ L4 = EncoderCapabilities(
     has_h264_nvenc=True,
     temporal_aq_encoders={"hevc_nvenc", "h264_nvenc"},
     ten_bit_encoders={"hevc_nvenc", "av1_nvenc"},
+    b_frame_encoders={"hevc_nvenc", "av1_nvenc"},
 )
+FULL_HD = MediaStreams(video=VideoInfo(width=1920, height=1080, fps=30.0))
 CPU_ONLY = EncoderCapabilities()
 # A Maxwell GPU (e.g. GTX 980): HEVC NVENC in 8-bit only, no AV1
 MAXWELL = EncoderCapabilities(has_gpu=True, has_hevc_nvenc=True, has_h264_nvenc=True)
@@ -43,10 +48,47 @@ def test_parse_streams():
     ]})
     assert [(a.index, a.codec_name, a.channels) for a in media.audio] == [(1, "aac", 2), (2, "dts", 6)]
     assert [s.codec_name for s in media.subtitles] == ["subrip"]
+    assert media.video == VideoInfo(width=0, height=0, fps=None)
+
+
+def test_parse_streams_keeps_the_first_real_video():
+    media = parse_streams({"streams": [
+        {"index": 0, "codec_type": "video", "codec_name": "mjpeg", "width": 600,
+         "height": 600, "avg_frame_rate": "0/0", "disposition": {"attached_pic": 1}},
+        {"index": 1, "codec_type": "video", "codec_name": "h264", "width": 1920,
+         "height": 1080, "avg_frame_rate": "30000/1001", "disposition": {"attached_pic": 0}},
+        {"index": 2, "codec_type": "video", "codec_name": "h264", "width": 640, "height": 360},
+    ]})
+    assert (media.video.width, media.video.height) == (1920, 1080)
+    assert abs(media.video.fps - 29.97) < 0.01
+    assert parse_rate("0/0") is None
+    assert parse_rate(None) is None
+    assert parse_rate("25") == 25.0
+
+
+def test_level_51_when_the_video_fits():
+    def fits(encoder, width, height, fps=30.0):
+        return fits_level_51(encoder, VideoInfo(width=width, height=height, fps=fps))
+
+    for encoder in ("hevc_nvenc", "av1_nvenc"):
+        assert fits(encoder, 1920, 1080, 120.0)
+        assert fits(encoder, 3840, 2160, 60.0)
+        assert fits(encoder, 2160, 3840, None)
+        assert not fits(encoder, 3840, 2160, 120.0)
+        assert not fits(encoder, 7680, 4320, 24.0)
+    # AV1 caps the height at 4352: a 5120x1440 (or the same video rotated) doesn't fit
+    assert fits("hevc_nvenc", 5120, 1440)
+    assert not fits("av1_nvenc", 5120, 1440)
+    assert not fits("av1_nvenc", 1440, 5120)
+    assert not fits("hevc_nvenc", 9000, 900)
+    # H.264, or an unknown picture: no level
+    assert not fits("h264_nvenc", 1920, 1080)
+    assert not fits_level_51("hevc_nvenc", None)
+    assert not fits("hevc_nvenc", 0, 0)
 
 
 def test_av1_nvenc_quality_and_10bit_on_gpu():
-    cmd = build_ffmpeg_command(job(RsVideoCodec.AV1, crf=30), "in", "out.mp4", L4, MediaStreams())
+    cmd = build_ffmpeg_command(job(RsVideoCodec.AV1, crf=30), "in", "out.mp4", L4, FULL_HD)
     assert cmd[cmd.index("-hwaccel") + 1] == "cuda"
     assert value_after(cmd, "-vf") == "scale_cuda=format=p010le"
     assert value_after(cmd, "-c:v") == "av1_nvenc"
@@ -54,12 +96,19 @@ def test_av1_nvenc_quality_and_10bit_on_gpu():
     assert value_after(cmd, "-tune") == "hq"
     assert value_after(cmd, "-rc") == "vbr"
     assert value_after(cmd, "-multipass") == "fullres"
-    assert value_after(cmd, "-rc-lookahead") == "32"
+    assert value_after(cmd, "-rc-lookahead") == "20"
     assert value_after(cmd, "-spatial-aq") == "1"
+    assert value_after(cmd, "-aq-strength") == "15"
     assert value_after(cmd, "-cq") == "30"
     assert value_after(cmd, "-b:v") == "0"
+    assert value_after(cmd, "-level") == "5.1"
+    assert value_after(cmd, "-bf") == "3"
+    assert value_after(cmd, "-b_ref_mode") == "middle"
     # temporal AQ only where the GPU probe found it
     assert "-temporal-aq" not in cmd
+    # No level for an unknown picture
+    cmd = build_ffmpeg_command(job(RsVideoCodec.AV1), "in", "out.mp4", L4, MediaStreams())
+    assert "-level" not in cmd
 
 
 def test_hevc_nvenc_main10_temporal_aq_hvc1():
@@ -71,9 +120,11 @@ def test_hevc_nvenc_main10_temporal_aq_hvc1():
 
 
 def test_h264_nvenc_stays_8bit_high():
-    cmd = build_ffmpeg_command(job(RsVideoCodec.H264), "in", "out.mkv", L4, MediaStreams())
+    cmd = build_ffmpeg_command(job(RsVideoCodec.H264), "in", "out.mkv", L4, FULL_HD)
     assert value_after(cmd, "-vf") == "scale_cuda=format=nv12"
     assert value_after(cmd, "-profile:v") == "high"
+    assert "-level" not in cmd
+    assert "-b_ref_mode" not in cmd
     assert "-tag:v" not in cmd
     assert "-movflags" not in cmd
 
@@ -194,3 +245,5 @@ def test_hevc_nvenc_8bit_when_gpu_lacks_10bit():
     assert value_after(cmd, "-vf") == "scale_cuda=format=nv12"
     assert value_after(cmd, "-profile:v") == "main"
     assert "-temporal-aq" not in cmd
+    # No B-frames as references where the probe didn't find them
+    assert "-b_ref_mode" not in cmd

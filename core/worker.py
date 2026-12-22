@@ -30,7 +30,10 @@ class EncoderCapabilities:
     # NVENC encoders whose hardware encodes 10-bit (probed: Maxwell GPUs encode
     # HEVC in 8-bit only, and ffmpeg refuses a 10-bit encode there)
     ten_bit_encoders: Set[str] = field(default_factory=set)
-    
+    # NVENC encoders whose hardware uses B-frames as references (probed: Turing
+    # and later for HEVC; ffmpeg refuses the encode where it can't)
+    b_frame_encoders: Set[str] = field(default_factory=set)
+
     def supports_codec(self, codec: RsVideoCodec) -> bool:
         """Check if hardware encoding is available for codec"""
         if codec == RsVideoCodec.AV1:
@@ -134,6 +137,17 @@ def detect_encoder_capabilities() -> EncoderCapabilities:
             print(f"✓ {encoder_name}: temporal AQ supported")
         elif works:
             print(f"✗ {encoder_name}: temporal AQ not supported")
+
+    # B-frames as references, as the redseat server encodes HEVC and AV1
+    for encoder_name, works in (
+        ("hevc_nvenc", caps.has_hevc_nvenc),
+        ("av1_nvenc", caps.has_av1_nvenc),
+    ):
+        if works and test_nvenc_encoder(encoder_name, NVENC_B_FRAME_ARGS):
+            caps.b_frame_encoders.add(encoder_name)
+            print(f"✓ {encoder_name}: B-frames as references supported")
+        elif works:
+            print(f"✗ {encoder_name}: B-frames as references not supported")
 
     _cached_capabilities = caps
     
@@ -353,20 +367,32 @@ class StreamInfo:
 
 
 @dataclass
+class VideoInfo:
+    """The video stream kept (the first real one, not cover art)"""
+    width: int = 0
+    height: int = 0
+    # Frames per second, None when unknown
+    fps: Optional[float] = None
+
+
+@dataclass
 class MediaStreams:
     """Audio and subtitle streams of the source (the video kept is its first real video stream)"""
     audio: List[StreamInfo] = field(default_factory=list)
     subtitles: List[StreamInfo] = field(default_factory=list)
+    video: Optional[VideoInfo] = None
 
 
 def probe_streams(path: str) -> Optional[MediaStreams]:
-    """Probe the audio and subtitle streams of a file. None when ffprobe fails."""
+    """Probe the video, audio and subtitle streams of a file. None when ffprobe fails."""
     try:
         result = subprocess.run(
             [
                 "ffprobe",
                 "-v", "error",
-                "-show_entries", "stream=index,codec_type,codec_name,channels,sample_rate",
+                "-show_entries",
+                "stream=index,codec_type,codec_name,channels,sample_rate,width,height,avg_frame_rate"
+                ":stream_disposition=attached_pic",
                 "-of", "json",
                 path,
             ],
@@ -400,7 +426,53 @@ def parse_streams(probe: dict) -> MediaStreams:
                 media.audio.append(info)
         elif stream.get("codec_type") == "subtitle":
             media.subtitles.append(info)
+        elif (
+            stream.get("codec_type") == "video"
+            and media.video is None
+            and not (stream.get("disposition") or {}).get("attached_pic")
+        ):
+            media.video = VideoInfo(
+                width=int(stream.get("width", 0) or 0),
+                height=int(stream.get("height", 0) or 0),
+                fps=parse_rate(stream.get("avg_frame_rate")),
+            )
     return media
+
+
+def parse_rate(rate) -> Optional[float]:
+    """ffprobe's "30000/1001" as frames per second, None when unknown ("0/0")"""
+    try:
+        num, _, den = str(rate or "").partition("/")
+        value = float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return value if value > 0 else None
+
+
+# Luma samples of a picture, and per second, at level 5.1 (the same in HEVC and AV1)
+LEVEL_51_PICTURE = 8_912_896
+LEVEL_51_RATE = 534_773_760
+# Longest side at level 5.1: HEVC's √(8 × picture samples); AV1's height cap
+# (its width cap, 8192, is then met). Checked on the longest side whichever way
+# the video is turned, as ffmpeg applies a rotation.
+LEVEL_51_SIDE = {"hevc_nvenc": 8444, "av1_nvenc": 4352}
+
+
+def fits_level_51(encoder: str, video: Optional[VideoInfo]) -> bool:
+    """
+    Whether the video fits level 5.1 for `encoder` (up to 4K at 60 fps); an
+    unknown frame rate is taken as 30. False for an unknown picture, or H.264.
+    """
+    side = LEVEL_51_SIDE.get(encoder)
+    if side is None or video is None or video.width <= 0 or video.height <= 0:
+        return False
+    picture = video.width * video.height
+    fps = video.fps or 30.0
+    return (
+        picture <= LEVEL_51_PICTURE
+        and picture * fps <= LEVEL_51_RATE
+        and max(video.width, video.height) <= side
+    )
 
 
 # Audio codecs each output container can hold as they are (stream copy).
@@ -424,14 +496,17 @@ MOV_FAMILY = {".mp4", ".m4v", ".mov"}
 
 # NVENC quality settings: slowest preset, two full-resolution passes, lookahead
 # and adaptive quantization. -rc vbr + -cq N + -b:v 0 is constant-quality mode.
+# The redseat server's settings, so a cq it finds locally means the same here.
 NVENC_QUALITY_ARGS = [
     "-preset", "p7",
     "-tune", "hq",
     "-rc", "vbr",
     "-multipass", "fullres",
-    "-rc-lookahead", "32",
+    "-rc-lookahead", "20",
     "-spatial-aq", "1",
+    "-aq-strength", "15",
 ]
+NVENC_B_FRAME_ARGS = ["-bf", "3", "-b_ref_mode", "middle"]
 # Pixel format fed to NVENC: 10-bit for AV1/HEVC when the GPU encodes it
 # (better quality per bit, fewer banding artifacts, even from 8-bit sources),
 # else 8-bit; H.264 always 8-bit (10-bit H.264 plays almost nowhere)
@@ -548,6 +623,8 @@ def build_ffmpeg_command(
             ten_bit=nvenc in caps.ten_bit_encoders,
             gpu_decode=gpu_decode,
             mov_family=mov_family,
+            b_frames=nvenc in caps.b_frame_encoders,
+            level_51=fits_level_51(nvenc, media.video if media else None),
         )
     
     # Fallback to CPU encoding
@@ -569,6 +646,8 @@ def build_nvenc_command(
     gpu_decode: bool = True,
     mov_family: bool = True,
     ten_bit: bool = False,
+    b_frames: bool = False,
+    level_51: bool = False,
 ) -> list:
     """
     Build NVENC hardware encoding command.
@@ -576,6 +655,11 @@ def build_nvenc_command(
     gpu_decode: decode with NVDEC and convert the pixel format on the GPU
     (scale_cuda). Otherwise decode and convert on the CPU; NVENC uploads the
     frames itself. The CPU path is the retry for sources NVDEC can't decode.
+
+    level_51: the video fits level 5.1 (fits_level_51). Without a level NVENC
+    picks the lowest the picture allows (4 for 1080p) and caps the bitrate to it
+    (12 Mb/s), whatever cq; 5.1 caps at 40 Mb/s and is what 4K players decode.
+    A video beyond it gets the level NVENC picks (it refuses 5.1 then).
     """
     ten_bit = ten_bit and encoder in NVENC_10BIT_ARGS
     pix_fmt = "p010le" if ten_bit else "nv12"
@@ -592,6 +676,10 @@ def build_nvenc_command(
     cmd += ["-cq", str(cq), "-b:v", "0"]
     if encoder in profiles:
         cmd += ["-profile:v", profiles[encoder]]
+    if level_51:
+        cmd += ["-level", "5.1"]
+    if b_frames:
+        cmd += NVENC_B_FRAME_ARGS
     if encoder == "hevc_nvenc" and mov_family:
         # hvc1 tag: what Apple players need to play HEVC in MP4/MOV
         cmd += ["-tag:v", "hvc1"]
