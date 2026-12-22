@@ -52,10 +52,19 @@ def next_attempt(job_id: str, stage: str) -> int:
     return attempt
 
 
-def record_call(job_id: str, stage: str, call_id: str):
-    calls = dict(calls_kv.get(job_id) or {})
-    calls[stage] = call_id
-    calls_kv[job_id] = calls
+def forget_job(job_id: str):
+    """Drop the bookkeeping of a job"""
+    for stage in ("copy", "transcode"):
+        attempts_kv.pop(f"{job_id}:{stage}", None)
+        calls_kv.pop(f"{job_id}:{stage}", None)
+
+
+def fail_job(job_id: str):
+    """Mark a job failed and remove its files"""
+    state = storage.get_state(job_id) or default_state(job_id)
+    state.status = RsVideoTranscodeStatus.FAILED
+    storage.set_state(job_id, state)
+    storage.delete_directory(storage.get_job_path(job_id))
 
 
 def handle_stage_failure(job_id: str, stage: str, attempt: int, error: Exception):
@@ -64,10 +73,7 @@ def handle_stage_failure(job_id: str, stage: str, attempt: int, error: Exception
     if attempt < MAX_ATTEMPTS:
         return
     print(f"⚠ ALL RETRIES EXHAUSTED for job {job_id}")
-    state = storage.get_state(job_id) or default_state(job_id)
-    state.status = RsVideoTranscodeStatus.FAILED
-    storage.set_state(job_id, state)
-    storage.delete_directory(storage.get_job_path(job_id))
+    fail_job(job_id)
 
 # Worker function (Modal-decorated)
 @app.function(
@@ -137,9 +143,7 @@ def cleanup_old_files():
             storage.delete_directory(folder_path)
             data.deleted_at = time_in_ms()
             storage.set_state(job_id, data)
-            attempts_kv.pop(f"{job_id}:copy", None)
-            attempts_kv.pop(f"{job_id}:transcode", None)
-            calls_kv.pop(job_id, None)
+            forget_job(job_id)
             deleted_count += 1
     
     storage.commit()
@@ -164,7 +168,11 @@ def process_copy(job_id: str, job: VideoConvertJob):
         dst = storage.get_file_path(job_id, "input")
         success = download_with_resume(url=job.source.url, output_path=dst, job_id=job_id, storage=storage)
         if not success:
-            raise Exception(f"Download failed for job {job_id}")
+            # It tried enough times and the job is given up (or cancelled): no Modal retry,
+            # which could wake a GPU for a job its client dropped
+            if not storage.is_cancelled(job_id):
+                fail_job(job_id)
+            return
 
         # Leave "downloading 100%" before the GPU worker starts: it can wait for a GPU.
         state = storage.get_state(job_id) or default_state(job_id)
@@ -173,7 +181,7 @@ def process_copy(job_id: str, job: VideoConvertJob):
         storage.set_state(job_id, state)
 
         call = transcode_worker.spawn(job_id, job)
-        record_call(job_id, "transcode", call.object_id)
+        calls_kv[f"{job_id}:transcode"] = call.object_id
     except Exception as e:
         handle_stage_failure(job_id, "copy", attempt, e)
         # Re-raise to trigger Modal retry (unless it's the final attempt)
@@ -182,11 +190,9 @@ def process_copy(job_id: str, job: VideoConvertJob):
 
 def worker_func(job_id: str, job: VideoConvertJob):
     """Start the download stage"""
-    attempts_kv.pop(f"{job_id}:copy", None)
-    attempts_kv.pop(f"{job_id}:transcode", None)
-    calls_kv.pop(job_id, None)
+    forget_job(job_id)
     call = process_copy.spawn(job_id, job)
-    record_call(job_id, "copy", call.object_id)
+    calls_kv[f"{job_id}:copy"] = call.object_id
 
 
 TERMINAL_STATUSES = (
@@ -196,6 +202,7 @@ TERMINAL_STATUSES = (
 )
 CALL_CHECK_INTERVAL_S = 30
 _last_call_check: dict = {}
+_dead_calls: dict = {}
 
 
 async def call_has_died(call_id: str) -> bool:
@@ -208,9 +215,9 @@ async def call_has_died(call_id: str) -> bool:
         return False  # finished successfully
     except (FunctionTimeoutError, OutputExpiredError):
         return True
-    except ModalTimeoutError:
+    except (ModalTimeoutError, TimeoutError):
         return False  # still queued or running
-    except (modal.exception.ConnectionError, modal.exception.InternalError, OSError) as e:
+    except (modal.exception.ConnectionError, OSError) as e:
         print(f"⚠ Could not check call {call_id}: {e}")
         return False
     except Exception as e:
@@ -223,28 +230,34 @@ async def reconcile_state(job_id: str, state: RsVideoTranscodeJobStatus) -> RsVi
     """Fail jobs whose Modal call died without writing a final state.
 
     A timeout kill or a crash skips the error handling of the workers, which would leave
-    the job on its last progress forever.
+    the job on its last progress forever. Seen dead by two checks in a row: one may be an
+    error of Modal's API.
     """
     if state.status in TERMINAL_STATUSES:
         _last_call_check.pop(job_id, None)
+        _dead_calls.pop(job_id, None)
         return state
     now = time.monotonic()
-    if now - _last_call_check.get(job_id, 0) < CALL_CHECK_INTERVAL_S:
+    last_check = _last_call_check.get(job_id)
+    if last_check is not None and now - last_check < CALL_CHECK_INTERVAL_S:
         return state
     _last_call_check[job_id] = now
 
-    calls = calls_kv.get(job_id) or {}
     # The download call ends once it has spawned the transcode: check the latest stage.
-    call_id = calls.get("transcode") or calls.get("copy")
+    call_id = calls_kv.get(f"{job_id}:transcode") or calls_kv.get(f"{job_id}:copy")
     if not call_id or not await call_has_died(call_id):
+        _dead_calls.pop(job_id, None)
+        return state
+    if _dead_calls.get(job_id) != call_id:
+        _dead_calls[job_id] = call_id
         return state
 
     # Re-read: the worker may have written a final state meanwhile
     state = storage.get_state(job_id) or state
     if state.status not in TERMINAL_STATUSES:
         print(f"⚠ Job {job_id} call {call_id} died without a final state: marking failed")
-        state.status = RsVideoTranscodeStatus.FAILED
-        storage.set_state(job_id, state)
+        fail_job(job_id)
+        state = storage.get_state(job_id) or state
     return state
 
 
