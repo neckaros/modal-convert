@@ -7,7 +7,7 @@ import os
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, Response
 from fastapi.responses import StreamingResponse
 import asyncio
-import json
+import time
 
 from pydantic import BaseModel, ConfigDict, Field
 from rs_common_interfaces_py import RsAudio, RsVideoCodec, RsVideoFormat, VideoConvertJob, RsVideoTranscodeJobStatus, RsVideoTranscodeStatus
@@ -30,11 +30,15 @@ class RsVideoCapabilities(BaseModel):
 
 
 def time_in_ms() -> int:
-    """Get current time in milliseconds"""
-    return int(asyncio.get_event_loop().time() * 1000)
-def create_app(storage: StorageBackend, worker_func, capabilities_func=None, 
-    cache_dict=None, download_url_base=None) -> FastAPI:
-    """Create FastAPI app with injected storage and worker"""
+    """Get current wall-clock time in milliseconds"""
+    return int(time.time() * 1000)
+def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
+    cache_dict=None, download_url_base=None, status_func=None) -> FastAPI:
+    """Create FastAPI app with injected storage and worker.
+
+    status_func: optional async (job_id, state) -> state, to correct the stored state
+    when polled (Modal: fail jobs whose call died without writing a final state).
+    """
     
     api = FastAPI(title="RS Video Converter API")
 
@@ -71,6 +75,8 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
         data = storage.get_state(job_id)
         if not data:
             raise HTTPException(status_code=404, detail="Unknown job_id")
+        if status_func is not None:
+            data = await status_func(job_id, data)
         return data
     
     @api.get("/{job_id}/link")
@@ -298,8 +304,6 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Error downloading file: {str(e)}")
     
-    return api
-    
     @api.get("/progress/{job_id}/events")
     async def sse_progress(job_id: str):
         async def event_gen():
@@ -312,10 +316,16 @@ def create_app(storage: StorageBackend, worker_func, capabilities_func=None,
                     createdAt=time_in_ms(),
                     deletedAt=None
                 )
-                payload = json.dumps(data)
+                if status_func is not None:
+                    data = await status_func(job_id, data)
+                payload = data.model_dump_json(by_alias=True)
                 yield f"data: {payload}\n\n"
                 
-                if data.status in (RsVideoTranscodeStatus.COMPLETED, RsVideoTranscodeStatus.FAILED):
+                if data.status in (
+                    RsVideoTranscodeStatus.COMPLETED,
+                    RsVideoTranscodeStatus.FAILED,
+                    RsVideoTranscodeStatus.CANCELED,
+                ):
                     if sent_done:
                         break
                     sent_done = True
