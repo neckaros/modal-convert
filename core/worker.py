@@ -307,7 +307,7 @@ def transcode_video(
 
 
         state.status = RsVideoTranscodeStatus.COMPLETED
-        state.progress = 100.0
+        state.progress = 1.0
         state.filename = f"output{job.request.format.to_extension()}"
         state.path = dst
         storage.set_state(job_id, state)
@@ -782,6 +782,11 @@ def build_cpu_h264_command(src: str, crf: int, stream_args: list) -> list:
     ]
 
 
+def progress_fraction(done: float, total: float) -> float:
+    """How far a stage is, from 0 to 1: under 1 until the stage says it ended"""
+    return min(0.99, max(0.0, round(done / total, 4)))
+
+
 def run_ffmpeg_with_progress(
     cmd: list,
     duration_s: Optional[float],
@@ -804,7 +809,7 @@ def run_ffmpeg_with_progress(
     )
     
     last_emit = time.time()
-    pct = 0
+    progress = 0.0
     frame_count = 0
     last_out_time_s = 0
     
@@ -878,11 +883,11 @@ def run_ffmpeg_with_progress(
                     last_out_time_s = out_time_s
                     
                     if duration_s and duration_s > 0:
-                        pct = min(99, max(0, int((out_time_s / duration_s) * 100)))
+                        progress = progress_fraction(out_time_s, duration_s)
                         progress_updated = True
-                        print(f"Progress: {pct}% ({out_time_s:.1f}s / {duration_s:.1f}s)")
+                        print(f"Progress: {progress:.0%} ({out_time_s:.1f}s / {duration_s:.1f}s)")
                         state.status = RsVideoTranscodeStatus.PROCESSING
-                        state.progress = float(pct)
+                        state.progress = progress
                         storage.set_state(job_id, state)
                         sys.stdout.flush()
                         
@@ -902,11 +907,11 @@ def run_ffmpeg_with_progress(
                         last_out_time_s = out_time_s
                         
                         if duration_s and duration_s > 0:
-                            pct = min(99, max(0, int((out_time_s / duration_s) * 100)))
+                            progress = progress_fraction(out_time_s, duration_s)
                             progress_updated = True
-                            print(f"Progress: {pct}% ({out_time_s:.1f}s / {duration_s:.1f}s)")
+                            print(f"Progress: {progress:.0%} ({out_time_s:.1f}s / {duration_s:.1f}s)")
                             state.status = RsVideoTranscodeStatus.PROCESSING
-                            state.progress = float(pct)
+                            state.progress = progress
                             storage.set_state(job_id, state)
                             sys.stdout.flush()
                             
@@ -918,7 +923,7 @@ def run_ffmpeg_with_progress(
                 now = time.time()
                 if now - last_emit > 1.0:
                     state.status = RsVideoTranscodeStatus.PROCESSING
-                    state.progress = float(pct)
+                    state.progress = progress
 
                     storage.set_state(job_id, state)
                     last_emit = now
@@ -932,7 +937,7 @@ def run_ffmpeg_with_progress(
         # The caller marks the job FAILED: it may still retry another way
         if ret == 0:
             state.status = RsVideoTranscodeStatus.PROCESSING
-            state.progress = 100.0
+            state.progress = 1.0
             storage.set_state(job_id, state)
             print(f"\n✓ Encoding complete: {frame_count} frames")
         else:
@@ -1067,15 +1072,15 @@ def download_with_resume(
                                 # Update state every 2 seconds
                                 if now - last_state_update > 2.0:
                                     if total_size:
-                                        download_pct = min(99, int((downloaded / total_size) * 100))
+                                        progress = progress_fraction(downloaded, total_size)
                                         mb_downloaded = downloaded / (1024*1024)
                                         mb_total = total_size / (1024*1024)
 
-                                        print(f"Downloaded: {download_pct}% ({mb_downloaded:.1f} / {mb_total:.1f} MB)")
+                                        print(f"Downloaded: {progress:.0%} ({mb_downloaded:.1f} / {mb_total:.1f} MB)")
 
                                         state = storage.get_state(job_id)
                                         if state:
-                                            state.progress = download_pct
+                                            state.progress = progress
                                             state.status = RsVideoTranscodeStatus.DOWNLOADING
                                             storage.set_state(job_id, state)
                                     else:
@@ -1096,7 +1101,7 @@ def download_with_resume(
             # Final state update and commit
             state = storage.get_state(job_id)
             if state:
-                state.progress = 100
+                state.progress = 1.0
                 state.status = RsVideoTranscodeStatus.DOWNLOADING
                 storage.set_state(job_id, state)
 
